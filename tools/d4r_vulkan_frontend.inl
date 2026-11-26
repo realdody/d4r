@@ -1005,6 +1005,22 @@ static void native_vk_engine_reap()
         else ++it;
 }
 
+// Neither route reads the optional bias colour and transparency masks, so a frame that has one is rejected. Games that
+// always pass one (Red Dead Redemption 2) need D4R_VULKAN_IGNORE_MASKS=1, which drops them as the D3D12 routes do.
+static bool native_vk_rejects_masks(void* p)
+{
+    void* mask = nullptr;
+    d4r_ngx_get_void(p, "DLSS.Input.Bias.Current.Color.Mask", &mask);
+    void* transparency = nullptr;
+    d4r_ngx_get_void(p, "TransparencyMask", &transparency);
+    if (!mask && !transparency) return false;
+    static const bool ignore = env_uint("D4R_VULKAN_IGNORE_MASKS", 0) != 0;
+    if (!ignore) return true;
+    static std::once_flag once;
+    std::call_once(once, [] { logf("native Vulkan: ignoring the game's bias colour / transparency masks"); });
+    return false;
+}
+
 // A sampled view of `resource` the engine can read: the game's own, or a depth-only one for depth/stencil views.
 static bool native_vk_engine_image(NativeVkEngineState& state, const NgxVkResource* resource, bool output,
                                    d4r::GameImage& image)
@@ -1367,9 +1383,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
     }
     FrameParams params;
     native_vk_read_params(&feature, p, params);
-    void* mask = nullptr; d4r_ngx_get_void(p, "DLSS.Input.Bias.Current.Color.Mask", &mask);
-    void* transparency = nullptr; d4r_ngx_get_void(p, "TransparencyMask", &transparency);
-    if (mask || transparency) return refuse("bias colour and transparency masks are not implemented");
+    if (native_vk_rejects_masks(p)) return refuse("bias colour and transparency masks are not implemented");
 
     // On AMD's driver a new render size cannot go to the Vulkan network: retire this engine (it is destroyed once its
     // recordings have run) and build vkhip for the new size, starting without history
@@ -1687,10 +1701,7 @@ D4R_EXPORT NgxResult NVSDK_NGX_VULKAN_EvaluateFeature(VkCommandBuffer cmd, const
     native_vk_read_params(feature, p, params);
     params.hasExposure = frame->planes[3].buffer != VK_NULL_HANDLE;
     // Output subrect conversion and auxiliary masks are not implemented yet.
-    void* mask = nullptr;
-    d4r_ngx_get_void(p, "DLSS.Input.Bias.Current.Color.Mask", &mask);
-    void* transparency = nullptr; d4r_ngx_get_void(p, "TransparencyMask", &transparency);
-    if (params.outputBaseX || params.outputBaseY || mask || transparency ||
+    if (params.outputBaseX || params.outputBaseY || native_vk_rejects_masks(p) ||
         params.colorBaseX > frame->planes[0].image.width || params.colorBaseY > frame->planes[0].image.height ||
         params.renderWidth > frame->planes[0].image.width - params.colorBaseX ||
         params.renderHeight > frame->planes[0].image.height - params.colorBaseY)
