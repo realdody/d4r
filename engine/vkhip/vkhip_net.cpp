@@ -233,7 +233,9 @@ struct Net {
         ok &= load(proc, createBuffer, "vkCreateBuffer") && load(proc, destroyBuffer, "vkDestroyBuffer") &&
               load(proc, requirements, "vkGetBufferMemoryRequirements") && load(proc, allocate, "vkAllocateMemory") &&
               load(proc, freeMemory, "vkFreeMemory") && load(proc, bind, "vkBindBufferMemory") &&
-              load(proc, address, "vkGetBufferDeviceAddress") && load(proc, createLayout, "vkCreatePipelineLayout") &&
+              (load(proc, address, "vkGetBufferDeviceAddress") ||
+               load(proc, address, "vkGetBufferDeviceAddressKHR")) && // a pre-1.2 device has the KHR name only
+              load(proc, createLayout, "vkCreatePipelineLayout") &&
               load(proc, destroyLayout, "vkDestroyPipelineLayout") && load(proc, cmdBind, "vkCmdBindPipeline") &&
               load(proc, cmdPush, "vkCmdPushConstants") && load(proc, cmdDispatch, "vkCmdDispatch") &&
               load(proc, cmdBarrier, "vkCmdPipelineBarrier") && load(proc, cmdUpdate, "vkCmdUpdateBuffer") &&

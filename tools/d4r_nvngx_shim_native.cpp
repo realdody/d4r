@@ -64,6 +64,8 @@ void detect_engine_matrices(PFN_vkGetInstanceProcAddr instanceProc, VkInstance i
                 g_vk.float8 |= std::strcmp(extensions[index].extensionName, "VK_EXT_shader_float8") == 0;
     }
     auto features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(instanceProc(instance, "vkGetPhysicalDeviceFeatures2"));
+    if (!features2)
+        features2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(instanceProc(instance, "vkGetPhysicalDeviceFeatures2KHR"));
     auto matrices = reinterpret_cast<PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR>(
         instanceProc(instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR"));
     bool fp8 = false;
