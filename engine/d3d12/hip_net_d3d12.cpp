@@ -23,6 +23,11 @@
 #include <stdexcept>
 #include <vector>
 #include "../hip_net.h"
+#include "flag_handoff.h"
+#if __has_include("d4r_handoff_hsaco.h")
+#include "d4r_handoff_hsaco.h"   // engine/d3d12/handoff.hip, from scripts/build_d4r_nvngx_shim.sh
+#define D4R_HIP_HANDOFF 1
+#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -250,8 +255,21 @@ struct HipNetworkDx::Impl {
     hipExternalSemaphore_t fence = nullptr;   // useFence(): the shared D3D12 fence, imported
     uint32_t launches = 0;
     float milliseconds = 0;
+    // the flag hand-off (useFlags)
+    FlagHandoffDx dxFlags;
+    hipExternalMemory_t flagMemory = nullptr;
+    void* flagAt = nullptr;
+    hipModule_t flagModule = nullptr;
+    hipFunction_t flagHipWait = nullptr, flagHipSignal = nullptr;
+    uint32_t* gaveUp = nullptr;               // host copy of words 32..48
+    uint32_t flagLaunches = 0;
+    static constexpr uint32_t SpinCheckEvery = 32; // frames between readbacks of the give-up counts
+    bool flagsFailed = false;
     ~Impl() {
         if (network) network->wait();         // nothing queued may outlive the semaphore or the buffers
+        if (flagModule) (void)hipModuleUnload(flagModule);
+        if (gaveUp) (void)hipHostFree(gaveUp);
+        if (flagMemory) (void)hipDestroyExternalMemory(flagMemory);
         if (fence) (void)hipDestroyExternalSemaphore(fence);
     }
 };
@@ -324,11 +342,61 @@ void HipNetworkDx::launchAfter(uint64_t wait, uint64_t signal) {
     hipCheck(hipSignalExternalSemaphoresAsync(&impl->fence, &signalParams, 1, stream), "hipSignalExternalSemaphoresAsync");
     ++impl->launches;
 }
+void HipNetworkDx::useFlags() {
+#ifdef D4R_HIP_HANDOFF
+    ID3D12Device* device = impl->device;
+    ComPtr<ID3D12Resource> flags = sharedBuffer(device, FlagBytes);
+    FlagHandoffDx dxFlags;
+    dxFlags.create(device, flags.Get());
+    void* memory = nullptr;
+    impl->flagAt = importSharedBuffer(device, flags.Get(), FlagBytes, &memory);
+    impl->flagMemory = static_cast<hipExternalMemory_t>(memory);
+    hipCheck(hipModuleLoadData(&impl->flagModule, d4r_handoff_hsaco), "hipModuleLoadData (hand-off kernels)");
+    hipCheck(hipModuleGetFunction(&impl->flagHipWait, impl->flagModule, "d4r_handoff_wait"), "hipModuleGetFunction");
+    hipCheck(hipModuleGetFunction(&impl->flagHipSignal, impl->flagModule, "d4r_handoff_signal"), "hipModuleGetFunction");
+    void* host = nullptr;
+    hipCheck(hipHostMalloc(&host, GaveUpWords * 4, 0), "hipHostMalloc");
+    std::memset(host, 0, GaveUpWords * 4);
+    impl->gaveUp = static_cast<uint32_t*>(host);
+    const auto stream = static_cast<hipStream_t>(impl->network->stream());
+    hipCheck(hipMemsetAsync(impl->flagAt, 0, 256, stream), "hipMemsetAsync");
+    hipCheck(hipStreamSynchronize(stream), "hipStreamSynchronize");
+    impl->dxFlags = dxFlags;
+#else
+    throw std::runtime_error("this d4r_hip_net.dll was built without the hand-off kernels");
+#endif
+}
+uint32_t HipNetworkDx::recordFlagSignal(ID3D12GraphicsCommandList* list) {
+    if (!impl->dxFlags.ready()) throw std::runtime_error("recordFlagSignal() needs useFlags() first");
+    return impl->dxFlags.recordSignal(list);
+}
+void HipNetworkDx::recordFlagWait(ID3D12GraphicsCommandList* list, uint32_t frame) {
+    if (!impl->dxFlags.ready()) throw std::runtime_error("recordFlagWait() needs useFlags() first");
+    impl->dxFlags.recordWait(list, frame);
+}
+void HipNetworkDx::launchFlagged(uint32_t frame) {
+    if (!impl->dxFlags.ready()) throw std::runtime_error("launchFlagged() needs useFlags() first");
+    const auto stream = static_cast<hipStream_t>(impl->network->stream());
+    // a spin that gave up in an earlier frame (read back below, so some frames late)
+    if (impl->gaveUp[0] != 0 || impl->gaveUp[D3d12GaveUp - NetworkGaveUp] != 0) impl->flagsFailed = true;
+    void* flags = impl->flagAt;
+    void* arguments[] = {&flags, &frame};
+    hipCheck(hipModuleLaunchKernel(impl->flagHipWait, 1, 1, 1, 1, 1, 1, 0, stream, arguments, nullptr), "hand-off wait");
+    impl->network->launch();
+    hipCheck(hipModuleLaunchKernel(impl->flagHipSignal, 1, 1, 1, 1, 1, 1, 0, stream, arguments, nullptr), "hand-off signal");
+    if (impl->flagLaunches++ % Impl::SpinCheckEvery == 0)
+        hipCheck(hipMemcpyDtoHAsync(impl->gaveUp, static_cast<char*>(flags) + NetworkGaveUp * 4, GaveUpWords * 4, stream),
+                 "hipMemcpyDtoHAsync");
+    (void)hipStreamQuery(stream);   // hand the stream's work to the GPU now: nothing else flushes it
+    ++impl->launches;
+}
+bool HipNetworkDx::flagsHealthy() const { return !impl->flagsFailed; }
 void HipNetworkDx::finish() {
     impl->network->wait();
     impl->milliseconds = impl->network->lastMilliseconds();
 }
 float HipNetworkDx::lastMilliseconds() { return impl->milliseconds; }
+void HipNetworkDx::setTimed(bool timed) { impl->network->setTimed(timed); }
 std::vector<float> HipNetworkDx::debugNodeMicros(uint32_t phase, uint32_t trials) {
     impl->network->wait();
     return impl->network->debugNodeMicros(phase, trials);

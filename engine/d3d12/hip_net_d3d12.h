@@ -25,6 +25,7 @@
 struct ID3D12Device;
 struct ID3D12Resource;
 struct ID3D12Fence;
+struct ID3D12GraphicsCommandList;
 
 namespace d4r {
 class HipNetwork;
@@ -66,6 +67,20 @@ public:
     // after the front), the network, then a signal of `signal` (the queue waits for it before the back). Both
     // resources stay in COMMON; the fence orders every access, so no CPU wait or barrier is needed between them.
     void launchAfter(uint64_t wait, uint64_t signal);
+    // The flag hand-off (D4R_D3DHIP_SYNC=spin): no fence passes between the queues. A small shared buffer carries the
+    // frame number each way; HIP spins until the front has set it, and a shader in the game's list spins until the
+    // network has. Both spins are bounded. Throws when it cannot be set up (no hand-off kernels in this build).
+    void useFlags();
+    // Records, after the front's work: the flag that releases the network. Returns this frame's number.
+    uint32_t recordFlagSignal(ID3D12GraphicsCommandList* list);
+    // Records, before the back's work: the wait for frame `frame`'s head. Both change the list's compute root
+    // signature and pipeline.
+    void recordFlagWait(ID3D12GraphicsCommandList* list, uint32_t frame);
+    // Queues, without blocking: the wait for the front's flag, the network, the flag for the back. Call it once per
+    // recorded frame, as the list holding recordFlagSignal() is submitted.
+    void launchFlagged(uint32_t frame);
+    // False once a spin on either side gave up (that frame's output is wrong); use another hand-off from then on.
+    bool flagsHealthy() const;
     // Blocks until everything launchAfter() queued has finished (timing; lastMilliseconds() then holds the last one).
     void finish();
     // Diagnostic (the replay's D4R_REPLAY_HIP_PHASES): per window phase, the graph's median microseconds and the sum
@@ -75,6 +90,8 @@ public:
     std::vector<float> debugNodeMicros(uint32_t phase, uint32_t trials);
     // GPU time of the last run() (HIP events around the graph), 0 before the first run.
     float lastMilliseconds();
+    // HipNetwork::setTimed: false drops the per-launch timing events (lastMilliseconds() then returns 0).
+    void setTimed(bool timed);
     // One per run(), never reset.
     uint32_t launches() const;
 private:

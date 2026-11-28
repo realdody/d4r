@@ -7,6 +7,7 @@
 // events and the per-evaluation frame counter - is the same code.
 #define __HIP_PLATFORM_AMD__
 #include "hip_net.h"
+#include "k_trim.h"
 #include <hip/hip_runtime_api.h>
 #ifdef _WIN32
 #include <hip/hip_ext.h>
@@ -131,7 +132,7 @@ struct HipNetwork::Impl {
     hipGraphExec_t executable[MaxGraphs]{};
     uint32_t graphs = 2, frame = 0;
     hipEvent_t start = nullptr, stop = nullptr;
-    bool pending = false;
+    bool pending = false, timed = true, recorded = false; // recorded: the events hold the last launch
     void* outputPtr = nullptr; uint64_t outputBytes = 0;
     // Windows M chain (D4R_HIP_M_CHAIN, default on): the nodes launch directly, after the flags' clear
     bool direct = false;
@@ -322,6 +323,19 @@ HipNetwork::HipNetwork(const std::string& directory, uint32_t width, uint32_t he
     n.graphs = kPreset ? MaxGraphs : 2;
     for (uint32_t phase = 0; phase < n.graphs; ++phase) {
         auto& nodes = n.nodes[phase];
+        // preset K: only the windows the output depends on, as vkhip dispatches (k_trim.h; D4R_ENGINE_K_TRIM=0: all)
+        uint32_t trimmed[2][11]{};
+        const char* trimEnv = std::getenv("D4R_ENGINE_K_TRIM");
+        const bool trim = kPreset && (!trimEnv || std::strcmp(trimEnv, "0") != 0);
+        if (trim) {
+            static_assert(KLayers == 11, "k_trim.h's layer count");
+            int32_t size[2][11], shift[2][11];
+            for (uint32_t i = 0; i < 11; ++i) {
+                size[0][i] = base[i].k.W; size[1][i] = base[i].k.H;
+                kShift(KPlan[i].role, phase, shift[0][i], shift[1][i]);
+            }
+            trimmedGroups(size, shift, {width, height}, trimmed);
+        }
         for (uint32_t i = 0; i < layers; ++i) {
             const auto& kernel = n.kernels[layerKernel[i]];
             Params params = base[i];
@@ -340,7 +354,8 @@ HipNetwork::HipNetwork(const std::string& directory, uint32_t width, uint32_t he
             } else {
                 Node node; node.function = kernel.main; node.params = params;
                 if (kPreset) {
-                    node.gx = (params.k.W + params.k.sx + 7) / 8; node.gy = (params.k.H + params.k.sy + 7) / 8;
+                    node.gx = trim ? trimmed[0][i] : uint32_t(params.k.W + params.k.sx + 7) / 8;
+                    node.gy = trim ? trimmed[1][i] : uint32_t(params.k.H + params.k.sy + 7) / 8;
                 } else {
                     node.gx = (params.m.tw + params.m.sx + 7) / 8; node.gy = (params.m.th + params.m.sy + 7) / 8;
                     if (n.direct) {
@@ -390,16 +405,17 @@ HipNetwork::HipNetwork(const std::string& directory, uint32_t width, uint32_t he
 HipNetwork::~HipNetwork() = default;
 void HipNetwork::launch() {
     auto& n = *impl;
-    HIPCHECK(hipEventRecord(n.start, n.stream));
+    if (n.timed) HIPCHECK(hipEventRecord(n.start, n.stream));
     n.runPhase(n.frame);
     ++n.frame;
-    HIPCHECK(hipEventRecord(n.stop, n.stream));
+    if (n.timed) HIPCHECK(hipEventRecord(n.stop, n.stream));
+    n.recorded = n.timed;
     n.pending = true;
 }
 bool HipNetwork::done() {
     auto& n = *impl;
     if (!n.pending) return true;
-    const hipError_t e = hipEventQuery(n.stop);
+    const hipError_t e = n.recorded ? hipEventQuery(n.stop) : hipStreamQuery(n.stream);
     if (e == hipErrorNotReady) return false;
     check(e, "hipEventQuery"); n.pending = false; return true;
 }
@@ -454,5 +470,10 @@ float HipNetwork::debugGraphMicros(uint32_t phase, uint32_t trials) {
     return samples[samples.size() / 2];
 }
 uint32_t HipNetwork::phases() const { return impl->graphs; }
-float HipNetwork::lastMilliseconds() { float ms = 0; HIPCHECK(hipEventElapsedTime(&ms, impl->start, impl->stop)); return ms; }
+void HipNetwork::setTimed(bool timed) { impl->timed = timed; }
+float HipNetwork::lastMilliseconds() {
+    float ms = 0;
+    if (impl->recorded) HIPCHECK(hipEventElapsedTime(&ms, impl->start, impl->stop));
+    return ms;
+}
 } // namespace d4r

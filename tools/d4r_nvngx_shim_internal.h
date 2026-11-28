@@ -1643,6 +1643,11 @@ struct HipNetApi
     // optional (older d4r_hip_net.dll has neither): GPU-side ordering through a shared D3D12 fence
     int (*useFence)(void*, ID3D12Fence*, char*, unsigned) = nullptr;
     int (*launchAfter)(void*, unsigned long long, unsigned long long, char*, unsigned) = nullptr;
+    // optional: the flag hand-off (D4R_D3DHIP_SYNC=spin, preset K)
+    int (*useFlags)(void*, char*, unsigned) = nullptr;
+    unsigned (*recordFlagSignal)(void*, ID3D12GraphicsCommandList*) = nullptr;
+    void (*recordFlagWait)(void*, ID3D12GraphicsCommandList*, unsigned) = nullptr;
+    int (*launchFlagged)(void*, unsigned, char*, unsigned) = nullptr;
     // optional (older d4r_hip_net.dll has none): Ray Reconstruction preset F's network (hip_net_rr.h)
     void* (*rrCreate)(ID3D12Device*, const char*, int, unsigned, unsigned, unsigned, unsigned, ID3D12Resource*,
                       unsigned long long, char*, unsigned) = nullptr;
@@ -1679,6 +1684,14 @@ struct EngineDxFeature
     // `front` is shared with HIP: the network waits for the front and the back waits for the network on the GPU
     // (engine_dx_hip_network), so the game's thread never blocks between the parts
     bool hipFenced = false;
+    // D4R_D3DHIP_SYNC=spin (preset K): the flag hand-off instead (hip_net_d3d12.h useFlags). One slot per split list
+    // that can be in flight, holding the flag number its front sets
+    bool hipSpin = false;
+    struct FlagSlot
+    {
+        EngineDxFeature* state = nullptr;
+        unsigned frame = 0;
+    } flagSlots[8]{};
     uint32_t hipWidth = 0, hipHeight = 0;
     // Ray Reconstruction preset F instead (d4rHipRr*): the network over the denoiser's shared plane arena; `front`,
     // frontValue and hipFenced as above

@@ -102,8 +102,33 @@ else
   printf 'd3dhip: no HIP SDK (set D4R_ROCM_DIR); the shim has no native HIP network\n'
 fi
 if [[ -n "$HIP_SOURCES" ]]; then
+  # d3dhip's flag hand-off kernels (engine/d3d12/handoff.hip), embedded in d4r_hip_net.dll for every RDNA3/4 target.
+  # Without the SDK's clang the DLL is built without them (D4R_D3DHIP_SYNC=spin then reports why).
+  HANDOFF_DIR="$ROOT/build/d3dhip-handoff"
+  rm -rf "$HANDOFF_DIR"
+  mkdir -p "$HANDOFF_DIR"
+  HIP_CLANG="$ROCM_DIR/lib/llvm/bin/clang++"
+  if [[ -x "$HIP_CLANG" || -x "$HIP_CLANG.exe" ]]; then
+    HANDOFF_ARCHS=()
+    for arch in gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1200 gfx1201; do
+      HANDOFF_ARCHS+=("--offload-arch=$arch")
+    done
+    "$HIP_CLANG" -x hip -nogpuinc -nogpulib -O3 --offload-device-only "${HANDOFF_ARCHS[@]}" \
+      -o "$HANDOFF_DIR/handoff.hipfb" "$ROOT/engine/d3d12/handoff.hip"
+    python3 - "$HANDOFF_DIR/handoff.hipfb" "$HANDOFF_DIR/d4r_handoff_hsaco.h" <<'PY'
+import sys
+data = open(sys.argv[1], 'rb').read()
+with open(sys.argv[2], 'w') as out:
+    out.write('alignas(4096) static const unsigned char d4r_handoff_hsaco[] = {\n')
+    for at in range(0, len(data), 24):
+        out.write(''.join(f'{byte},' for byte in data[at:at + 24]) + '\n')
+    out.write('};\n')
+PY
+  else
+    printf 'd3dhip: no clang in %s; no flag hand-off kernels\n' "$ROCM_DIR"
+  fi
   "$MINGW_CXX" -std=c++20 -O2 -Wall -Wextra -Wno-missing-field-initializers -DD4R_ENGINE_HIP -D__HIP_PLATFORM_AMD__ \
-    $HIP_DEFINES $HIP_INCLUDES -shared -static -static-libgcc -static-libstdc++ \
+    $HIP_DEFINES $HIP_INCLUDES -I"$HANDOFF_DIR" -shared -static -static-libgcc -static-libstdc++ \
     "$ROOT/engine/d3d12/hip_net_bridge.cpp" $HIP_SOURCES $HIP_LIBS -luuid -ld3d12 -ldxgi -o "$ROOT/build/d4r_hip_net.dll"
   printf 'Built %s\n' "$ROOT/build/d4r_hip_net.dll"
 fi

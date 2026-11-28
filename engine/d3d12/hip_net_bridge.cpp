@@ -56,6 +56,7 @@ __declspec(dllexport) void* d4rHipNetCreate(ID3D12Device* device, const char* di
     try {
         auto net = std::make_unique<Net>();
         net->network = std::make_unique<d4r::dx::HipNetworkDx>(device, directory, width, height, tokenBytes, headBytes);
+        net->network->setTimed(false);   // the shim reads no HIP timings (d4rHipNetMilliseconds returns 0)
         return net.release();
     } catch (const std::exception& e) {
         setError(error, errorBytes, e.what());
@@ -111,6 +112,49 @@ __declspec(dllexport) int d4rHipNetLaunchAfter(void* net, unsigned long long wai
     try {
         static_cast<Net*>(net)->network->launchAfter(wait, signal);
         return 0;
+    } catch (const std::exception& e) {
+        setError(error, errorBytes, e.what());
+        return -1;
+    }
+}
+// The flag hand-off (hip_net_d3d12.h). 0: the record and launch entries below may be used.
+__declspec(dllexport) int d4rHipNetUseFlags(void* net, char* error, unsigned errorBytes) {
+    if (net == nullptr) {
+        setError(error, errorBytes, "the network is not created");
+        return -1;
+    }
+    try {
+        static_cast<Net*>(net)->network->useFlags();
+        return 0;
+    } catch (const std::exception& e) {
+        setError(error, errorBytes, e.what());
+        return -1;
+    }
+}
+// Records the front's flag; returns the frame number (never 0 on success), 0 on failure.
+__declspec(dllexport) unsigned d4rHipNetRecordFlagSignal(void* net, ID3D12GraphicsCommandList* list) {
+    try {
+        return net != nullptr ? static_cast<Net*>(net)->network->recordFlagSignal(list) : 0;
+    } catch (const std::exception&) {
+        return 0;
+    }
+}
+__declspec(dllexport) void d4rHipNetRecordFlagWait(void* net, ID3D12GraphicsCommandList* list, unsigned frame) {
+    try {
+        if (net != nullptr) static_cast<Net*>(net)->network->recordFlagWait(list, frame);
+    } catch (const std::exception&) {
+    }
+}
+// 0: queued; -1: *error says what failed; 1: queued, but a spin has given up and the hand-off should be dropped.
+__declspec(dllexport) int d4rHipNetLaunchFlagged(void* net, unsigned frame, char* error, unsigned errorBytes) {
+    if (net == nullptr) {
+        setError(error, errorBytes, "the network is not created");
+        return -1;
+    }
+    try {
+        auto& network = *static_cast<Net*>(net)->network;
+        network.launchFlagged(frame);
+        return network.flagsHealthy() ? 0 : 1;
     } catch (const std::exception& e) {
         setError(error, errorBytes, e.what());
         return -1;

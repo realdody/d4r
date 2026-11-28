@@ -37,6 +37,9 @@ public:
     HipNetwork(const HipNetwork&) = delete;
     HipNetwork& operator=(const HipNetwork&) = delete;
     void launch();      // queues the network; input tokens must already be complete
+    // false: launch() records no events around the network. On Windows HIP the pair costs about 50 us a frame on an
+    // RX 7800 XT; lastMilliseconds() then returns 0 and done() waits for the stream.
+    void setTimed(bool timed);
     bool done();        // true once the queued layers have finished
     void wait();        // blocks until they have
     float lastMilliseconds(); // GPU time of the last finished launch

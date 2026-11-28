@@ -149,3 +149,29 @@ the exact reconstruction (0.73 ms) and the large HIP layers (enc0, enc1, dec1, d
 tuned). Native-half Gaussian sums in the reconstruction (the reference's own arithmetic, -0.06 ms) differ from the
 current Windows build's f32 sums, which were chosen because AMD's Cyberpunk application profile breaks native half
 accumulation.
+
+## Flag hand-off (D4R_D3DHIP_SYNC=spin, preset K, opt-in), 2026-11-28
+
+`[Env] D4R_D3DHIP_SYNC=spin` replaces the shared fence between the two APIs with two frame numbers in a small shared
+buffer: the front's last dispatch writes one, a one-wave HIP kernel spins on it ahead of the network, and a compute
+shader at the start of the back spins on the number HIP writes after the network (engine/d3d12/handoff.hip). Both spins
+are bounded (0.4 s HIP, about 0.3 s D3D12); a give-up leaves that frame stale and returns to the fence hand-off. The HIP
+wave also spins while the GPU is still working through whatever the game queued ahead of the front. Not tried in a game.
+
+The same change stops recording HIP events around each network launch in the shim (HipNetwork::setTimed), in every
+hand-off mode.
+
+RX 7800 XT, driver 32.0.32029.2010, D3D12 harness, 720p -> 1440p, 5 interleaved rounds of 600 frames: vkhip 1.622 ms,
+d3dhip fence 1.819, d3dhip spin 1.751; spin output byte-identical to fence, no give-ups. GPU timestamps on both sides put
+the spin hand-off at about 1 us. With only the events removed the fence mode did not get faster (1.207 ms network stage
+against 1.213); in spin mode their removal took about 54 us off.
+
+## The rest of the gap: trimmed windows, and the compute queue (same day)
+
+Preset K's HIP launches covered the whole padded token grid; vkhip dispatches only the windows the output depends on.
+hip_net.cpp now uses the same rule (engine/k_trim.h; D4R_ENGINE_K_TRIM=0: all). Byte-identical at 1080p, 1200p,
+1440p, 3440x1440 and 4K outputs; 23 - 28 us faster at 720p -> 1440p.
+
+What remains is the queue, not HIP. vkhip in the Vulkan harness: network 1.018 ms on the graphics queue, 1.097 ms on
+a compute queue (D4R_HARNESS_COMPUTE_QUEUE=1, per-layer stamps, output identical). HIP in spin mode takes 1.101 ms.
+(An earlier version of this section blamed HIP's barriers between kernels; that was wrong.)

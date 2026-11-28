@@ -56,6 +56,10 @@ static bool load_hip_net()
     }
     g_hipApi.useFence = reinterpret_cast<decltype(g_hipApi.useFence)>(GetProcAddress(module, "d4rHipNetUseFence"));
     g_hipApi.launchAfter = reinterpret_cast<decltype(g_hipApi.launchAfter)>(GetProcAddress(module, "d4rHipNetLaunchAfter"));
+    g_hipApi.useFlags = reinterpret_cast<decltype(g_hipApi.useFlags)>(GetProcAddress(module, "d4rHipNetUseFlags"));
+    g_hipApi.recordFlagSignal = reinterpret_cast<decltype(g_hipApi.recordFlagSignal)>(GetProcAddress(module, "d4rHipNetRecordFlagSignal"));
+    g_hipApi.recordFlagWait = reinterpret_cast<decltype(g_hipApi.recordFlagWait)>(GetProcAddress(module, "d4rHipNetRecordFlagWait"));
+    g_hipApi.launchFlagged = reinterpret_cast<decltype(g_hipApi.launchFlagged)>(GetProcAddress(module, "d4rHipNetLaunchFlagged"));
     g_hipApi.rrCreate = reinterpret_cast<decltype(g_hipApi.rrCreate)>(GetProcAddress(module, "d4rHipRrCreate"));
     g_hipApi.rrExternal = reinterpret_cast<decltype(g_hipApi.rrExternal)>(GetProcAddress(module, "d4rHipRrExternal"));
     g_hipApi.rrRun = reinterpret_cast<decltype(g_hipApi.rrRun)>(GetProcAddress(module, "d4rHipRrRun"));
@@ -591,6 +595,7 @@ static void engine_dx_end_timing(EngineDxFeature& state, int slot, ID3D12Graphic
 #ifdef D4R_ENGINE_D3DHIP
 static bool engine_dx_split_ready();
 static void engine_dx_hip_fence(EngineDxFeature& state);
+static void engine_dx_hip_flags(EngineDxFeature& state);
 static void engine_dx_hip_network(void* owner, ID3D12CommandQueue* queue);
 #endif
 
@@ -843,6 +848,43 @@ static void engine_dx_hip_fence(EngineDxFeature& state)
                                               : g_hipApi.useFence(state.hip, state.front.Get(), error, sizeof(error))) == 0;
     logf("engine backend (D3D12, d3dhip): %s", state.hipFenced ? "GPU-fence handoff (no CPU wait between the parts)"
                                                                 : (std::string("CPU-serialized handoff: ") + error).c_str());
+}
+
+// D4R_D3DHIP_SYNC=spin: neither queue waits on a fence. The front ends by setting a flag in a buffer shared with HIP,
+// HIP spins on it, runs the network and sets a second flag, on which a shader at the start of the back spins. The
+// scheduler round trip of the fences (tens of microseconds) is gone; a HIP wave spins while the GPU is still working
+// towards the front. Falls back to the fence hand-off when it cannot be set up, or once a spin gave up.
+static void engine_dx_hip_flags(EngineDxFeature& state)
+{
+    if (env_string("D4R_D3DHIP_SYNC") != "spin")
+        return;
+    if (!g_hipApi.useFlags || !g_hipApi.recordFlagSignal || !g_hipApi.recordFlagWait || !g_hipApi.launchFlagged)
+    {
+        logf("engine backend (D3D12, d3dhip): this d4r_hip_net.dll has no flag hand-off");
+        return;
+    }
+    char error[256] = {};
+    state.hipSpin = g_hipApi.useFlags(state.hip, error, sizeof(error)) == 0;
+    logf("engine backend (D3D12, d3dhip): %s", state.hipSpin ? "flag hand-off (spinning, no fence between the parts)"
+                                                              : (std::string("no flag hand-off: ") + error).c_str());
+}
+
+// The between-parts hook of a flag hand-off frame: queue the HIP side; the back is submitted right after and spins.
+static void engine_dx_hip_flagged(void* owner, ID3D12CommandQueue*)
+{
+    auto& slot = *static_cast<EngineDxFeature::FlagSlot*>(owner);
+    EngineDxFeature& state = *slot.state;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.hip)
+        return;
+    char error[256] = {};
+    const int result = g_hipApi.launchFlagged(state.hip, slot.frame, error, sizeof(error));
+    if (result != 0 && state.hipSpin)
+    {
+        state.hipSpin = false;
+        logf("engine backend (D3D12, d3dhip): %s; fence hand-off from the next frame",
+             result < 0 ? error : "a flag wait gave up (that frame's output was stale)");
+    }
 }
 
 // d4r_split's between-parts hook: the front has been submitted on `queue`. Wait for it on the CPU, run the network's
@@ -1508,6 +1550,7 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
                     if (state->hip == nullptr)
                         throw std::runtime_error(error[0] != '\0' ? error : "the HIP network could not be created");
                     engine_dx_hip_fence(*state);
+                    engine_dx_hip_flags(*state);
                     state->hipTokens = g_hipApi.tokens(state->hip);
                     state->hipHead = g_hipApi.head(state->hip);
                     const d4r::dx::ExternalNetworkDx external{state->hipTokens.Get(), state->hipHead.Get()};
@@ -1559,17 +1602,30 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
 #ifdef D4R_ENGINE_D3DHIP
         if (state.hip != nullptr)
         {
+            EngineDxFeature::FlagSlot* flagged = nullptr;
             {
                 std::lock_guard<std::mutex> lock(state.mutex);
                 startTiming(kEngineDxStagesKHip, stage_count(kEngineDxStagesKHip));
                 state.upscaler->recordFront(list, game, marks.profiler(1));
+                if (state.hipSpin)
+                {
+                    EngineDxFeature::FlagSlot& slot = state.flagSlots[frame % std::size(state.flagSlots)];
+                    slot.state = &state;
+                    slot.frame = g_hipApi.recordFlagSignal(state.hip, list);
+                    if (slot.frame != 0)
+                        flagged = &slot;
+                }
             }
             // the split's mutex is taken here without state.mutex: the between-parts hook takes them the other way
             ID3D12GraphicsCommandList* back = nullptr;
-            const bool split = native_split_frame(feature, list, frame, engine_dx_hip_network, &state, &back);
+            const bool split = flagged != nullptr
+                                   ? native_split_frame(feature, list, frame, engine_dx_hip_flagged, flagged, &back)
+                                   : native_split_frame(feature, list, frame, engine_dx_hip_network, &state, &back);
             std::lock_guard<std::mutex> lock(state.mutex);
             if (split)
             {
+                if (flagged != nullptr)
+                    g_hipApi.recordFlagWait(state.hip, back, flagged->frame);
                 state.upscaler->recordBack(back, marks.profiler(5));
                 endTiming(back);
             }
