@@ -41,7 +41,8 @@ struct GameUpscaler::Impl {
     game_detail::StageProfile profile;
     game_detail::CanonicalInputs fallback;
     bool started = false;
-    uint32_t frames = 0;
+    uint32_t frames = 0;                       // with frame skip, network frames only
+    bool maySkip = false, skipped = true, skipNow = false;
     VkPhysicalDevice physical; VkDevice device;
     // the optional history dump (debug)
     std::string dumpDir; uint32_t dumpFrames = 0, dumpDone = 0; VkDeviceSize dumpBytes[3] = {};
@@ -145,9 +146,14 @@ void GameUpscaler::Impl::inputs(VkCommandBuffer cb, const GameFrame& frame) {
         throw std::runtime_error("packed depth requires a sampleable depth view");
     const bool directOutput = game_detail::directOutput(frame.output, frame.color, frame.motion, frame.depth, g.model.hasDirectOutput(frame.output.format));
     // Validates the settings before anything is recorded.
+    // never two in a row, never on a reset
+    const bool wantSkip = g.maySkip && frameSkip();
+    g.skipNow = wantSkip && !g.skipped && !frame.settings.reset;
+    const uint32_t before = g.frames;
+    uint32_t held = g.frames;
     auto plan = planKGameFrame(g.shape, frame.settings, g.model.hasDirectOrigins(), {directColor, frame.color.x, frame.color.y},
                                {directMotion, frame.motion.x, frame.motion.y}, {directDepth, frame.depth.x, frame.depth.y},
-                               {directOutput, frame.output.x, frame.output.y}, gameExposure, g.frames);
+                               {directOutput, frame.output.x, frame.output.y}, gameExposure, g.skipNow ? held : g.frames);
     if (!g.started) {
         if (!g.model.uploadRecorded()) g.model.recordUpload(cb);
         g.engine.recordInitialize(cb);
@@ -162,6 +168,13 @@ void GameUpscaler::Impl::inputs(VkCommandBuffer cb, const GameFrame& frame) {
         gameExposure ? frame.exposure.view : VK_NULL_HANDLE, frame.exposure.layout};
     g.engine.setFrame(images, plan.params.input, plan.params.output, &plan.windows, plan.exposureOn ? &plan.exposure : nullptr,
                       FrameOutput{directOutput ? frame.output.view : VK_NULL_HANDLE, frame.output.format});
+    g.engine.setSkip(g.skipNow, wantSkip);
+    if (wantSkip) reportFrameSkip(g.engine.canSkip());
+    if (g.skipNow && !g.engine.skipping()) {   // the network runs after all: it takes this window
+        g.frames = before + (held - before);
+        g.skipNow = false;
+    }
+    g.skipped = g.skipNow;
 }
 // Everything after the network: the copy into the game's output texture when the store was not direct.
 void GameUpscaler::Impl::result(VkCommandBuffer cb, const GameFrame& frame) {
@@ -169,6 +182,8 @@ void GameUpscaler::Impl::result(VkCommandBuffer cb, const GameFrame& frame) {
     if (game_detail::directOutput(frame.output, frame.color, frame.motion, frame.depth, g.model.hasDirectOutput(frame.output.format))) return;
     (g.engine.outputCopyIsRaw() ? game_detail::copyOutputRaw : game_detail::copyOutput)(cb, g.engine.outputImage(), frame.output, g.shape.outputWidth, g.shape.outputHeight);
 }
+void GameUpscaler::allowSkip() { impl->maySkip = true; }
+bool GameUpscaler::skipsNetwork() const { return impl->skipNow; }
 void GameUpscaler::record(VkCommandBuffer cb, const GameFrame& frame) {
     auto& g = *impl;
     g.profile.begin(cb, frame.profile, frame.settings.renderWidth, frame.settings.renderHeight,

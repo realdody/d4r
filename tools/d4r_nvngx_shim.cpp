@@ -3064,25 +3064,25 @@ void plugin_draw_tab(void*)
         api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, fsr_rr_denial_reason());
 
     api.Section("Super Resolution");
-    bool skip = d4r::dx::frameSkip();
+    bool skip = d4r::frameSkip();
     if (api.Checkbox("Frame skip (preset K, lossy)", &skip))
     {
-        d4r::dx::setFrameSkip(skip);
+        d4r::setFrameSkip(skip);
         api.SetString(g_optiPlugin, "FrameSkip", skip ? "true" : "false");
         plugin_log(OptiLog_Info, std::string("preset K frame skip: ") + (skip ? "on" : "off"));
     }
     api.ItemTooltip("Runs preset K's network on every other frame and reuses its last result in between.\n\n"
                     "Faster, but not the same picture: expect more ghosting where things uncover background, and\n"
                     "lights and particles that react a frame late. Frame times alternate between long and short.\n"
-                    "Direct3D 12 games only.\n\n"
+                    "Super Resolution preset K only.\n\n"
                     "Applies at once; Save INI keeps it ([Plugin.d4r] FrameSkip).");
-    if (skip && d4r::dx::frameSkipState() == d4r::dx::FrameSkipState::Active)
+    if (skip && d4r::frameSkipState() == d4r::FrameSkipState::Active)
         api.TextDisabled("Skipping every other frame.");
-    else if (skip && d4r::dx::frameSkipState() == d4r::dx::FrameSkipState::Unavailable)
+    else if (skip && d4r::frameSkipState() == d4r::FrameSkipState::Unavailable)
         api.TextColored(1.0f, 0.75f, 0.2f, 1.0f,
-                        "Not skipping: needs engine\\k\\output_k_skip.dxil and an output that is not RGB10A2.");
+                        "Not skipping: the model lacks the output_k*_skip shader for this output (or, D3D12, it is RGB10A2).");
     else if (skip)
-        api.TextDisabled("No Direct3D 12 preset K frame since it was turned on.");
+        api.TextDisabled("No preset K frame since it was turned on.");
 
     api.Section("About");
     api.TextDisabled((std::string("d4r runtime ") + D4R_RUNTIME_BUILD_ID).c_str());
@@ -3119,7 +3119,7 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
 
     api->GetString(plugin, "FrameSkip", saved, sizeof(saved), "auto");
     if (_stricmp(saved, "true") == 0 || _stricmp(saved, "false") == 0)
-        d4r::dx::setFrameSkip(_stricmp(saved, "true") == 0);
+        d4r::setFrameSkip(_stricmp(saved, "true") == 0);
 
     std::string registered;
     if (OPTI_API_HAS(api, RegisterProvider))

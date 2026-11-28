@@ -1,6 +1,5 @@
 #include "game_d3d12.h"
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
@@ -76,15 +75,7 @@ bool gameOutputTexture(ID3D12Device* device, const GameTexture& t, const Model& 
 }
 
 namespace {
-std::atomic<bool>& skipSwitch() {
-    static std::atomic<bool> on{std::getenv("D4R_ENGINE_K_SKIP") && std::atoi(std::getenv("D4R_ENGINE_K_SKIP"))};
-    return on;
-}
-std::atomic<FrameSkipState> skipState{FrameSkipState::Unseen};
 } // namespace
-void setFrameSkip(bool on) { skipSwitch() = on; skipState = FrameSkipState::Unseen; }
-bool frameSkip() { return skipSwitch(); }
-FrameSkipState frameSkipState() { return skipState; }
 
 struct GameUpscaler::Impl {
     Model& model;
@@ -236,9 +227,9 @@ void GameUpscaler::Impl::prepare(const GameFrame& frame, std::vector<D3D12_RESOU
     // setFrame validates everything before a command is recorded
     g.engine.setFrame(textures, plan.params.input, plan.params.output, &plan.windows, plan.exposureOn ? &plan.exposure : nullptr,
                       FrameOutput{frame.output.resource, frame.output.format});
-    g.engine.setSkip(g.skipNow);
+    g.engine.setSkip(g.skipNow, skipping);
     if (skipping)
-        skipState = g.engine.canSkip() ? FrameSkipState::Active : FrameSkipState::Unavailable;
+        reportFrameSkip(g.engine.canSkip());
     if (g.skipNow && !g.engine.skipping()) {   // the network runs after all: it takes this window
         g.frames = held;
         g.skipNow = false;

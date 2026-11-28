@@ -275,6 +275,7 @@ def build_dxil(index, output, ldr, target='windows'):
                      reconstruction + (['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=1']
                                        if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']),
                      wave=64, profile=stage_profile)
+    hlsl_build.build(HERE / 'skip_depth.comp', output / 'skip_depth.dxil', [], wave=64, profile=stage_profile)
     # the output stage of a frame without the network (D4R_ENGINE_K_SKIP); it writes the recurrent feature itself
     hlsl_build.build(HERE / 'output_k.comp', output / 'output_k_skip.dxil', ['-DK_SKIP=1'] + out_ldr_define + reconstruction +
                      (['-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=1'] if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']),
@@ -420,6 +421,17 @@ def main():
                 subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', f'-DLIN_BLEND={blend}',
                                 *([f'-D{define}=1'] if define else []), *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
                                 '-o', str(a.output / f'{store}{suffix}.spv')], check=True)
+    subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', str(HERE / 'skip_depth.comp'),
+                    '-o', str(a.output / 'skip_depth.spv')], check=True)
+    # frame skip (D4R_ENGINE_K_SKIP): each fast store's variant for a frame without the network
+    for blend, suffix in ((None, ''), ('0.5', '_lin50'), ('1.0', '_lin100')):
+        for define, store in ((None, 'output_k'), ('OUTPUT_RGB10', 'output_k_rgb10'), ('OUTPUT_RGBA8', 'output_k_store_rgba8'),
+                              ('OUTPUT_R11G11B10', 'output_k_store_r11g11b10'), ('OUTPUT_RGBA32F', 'output_k_store_rgba32f'),
+                              ('OUTPUT_BGRA8', 'output_k_store_bgra8'), ('OUTPUT_E5B9G9R9', 'output_k_store_e5b9g9r9')):
+            subprocess.run(['glslangValidator', '-V', '--target-env', 'vulkan1.3', '-DK_SKIP=1',
+                            *([f'-DLIN_BLEND={blend}'] if blend else []), *([f'-D{define}=1'] if define else []),
+                            *(['-DLDR=1'] if a.ldr else []), str(HERE / 'output_k.comp'),
+                            '-o', str(a.output / f'{store}{suffix}_skip.spv')], check=True)
     if a.hip_accuracy:
         for define, store in ((None, ''), ('OUTPUT_RGB10', '_rgb10'), ('OUTPUT_RGBA8', '_store_rgba8'),
                               ('OUTPUT_R11G11B10', '_store_r11g11b10')):

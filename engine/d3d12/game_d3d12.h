@@ -23,14 +23,6 @@ struct GameFrame {
 bool gameInputTexture(ID3D12Device* device, const GameTexture& texture, const char** reason = nullptr);
 bool gameOutputTexture(ID3D12Device* device, const GameTexture& texture, const Model& model, const char** reason = nullptr);
 
-// Preset K frame skip (lossy): the network every other frame. Starts from D4R_ENGINE_K_SKIP; may be switched at any
-// time from any thread, and takes effect with the next frame recorded.
-void setFrameSkip(bool on);
-bool frameSkip();
-// What the last frame recorded with frame skip on found: nothing yet, skipping, or unable to (no output_k_skip.dxil in
-// the model folder, or a packed RGB10A2 output).
-enum class FrameSkipState { Unseen, Active, Unavailable };
-FrameSkipState frameSkipState();
 
 class GameUpscaler {
 public:

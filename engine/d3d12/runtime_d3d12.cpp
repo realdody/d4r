@@ -110,7 +110,8 @@ struct Pipeline {
     std::vector<Binding> bindings;
     bool ags = false;     // root parameter 1: the AGS intrinsic UAV
     bool layerCbv = false;
-    void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr) {
+    void create(ID3D12Device* device, const std::vector<char>& dxil, std::vector<Binding> table, bool wmma, bool cbv = false, const char* name = nullptr,
+                bool rootUav = false) {   // root parameter 1: the caller's buffer at u0, space1 (never with wmma)
         bindings = std::move(table); ags = wmma; layerCbv = cbv;
         std::vector<D3D12_DESCRIPTOR_RANGE> ranges;
         std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
@@ -133,14 +134,14 @@ struct Pipeline {
         parameters[0].DescriptorTable = {UINT(ranges.size()), ranges.data()};
         parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        parameters[1].Descriptor = {0, AgsSpace};
+        parameters[1].Descriptor = {0, rootUav ? 1u : AgsSpace};
         parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         if (layerCbv) {
             auto& cb = parameters[ags ? 2 : 1];
             cb.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             cb.Descriptor = {0, 0}; cb.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         }
-        D3D12_ROOT_SIGNATURE_DESC desc{(ags ? 2u : 1u) + (layerCbv ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        D3D12_ROOT_SIGNATURE_DESC desc{(ags || rootUav ? 2u : 1u) + (layerCbv ? 1u : 0u), parameters, UINT(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, error;
         if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &error)))
             throw std::runtime_error(std::string("root signature: ") + (error ? static_cast<const char*>(error->GetBufferPointer()) : "?"));
@@ -209,7 +210,7 @@ struct Model::Impl {
     ComPtr<ID3D12Resource> weights, lut, upload;
     KModelData data;
     std::array<Pipeline, KLayers> network;
-    Pipeline input, output, outputRgb10, outputSkip, tok;
+    Pipeline input, output, outputRgb10, outputSkip, skipDepth, tok;
     std::array<Pipeline, 2> exposure;
     bool uploaded = false, hasExposure = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
@@ -274,7 +275,11 @@ Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::mak
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "input_k");
     m.output.create(device, shader("output_k"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k");
     if (fileExists(directory + "/output_k_rgb10.dxil")) m.outputRgb10.create(device, shader("output_k_rgb10"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_rgb10");
-    if (fileExists(directory + "/output_k_skip.dxil")) m.outputSkip.create(device, shader("output_k_skip"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_skip");
+    // frame skip: both shaders or neither; skip_depth takes the output table's parameters (t0) and depth (t5)
+    if (m.srvParamsHead && !m.cbvParams && fileExists(directory + "/output_k_skip.dxil") && fileExists(directory + "/skip_depth.dxil")) {
+        m.outputSkip.create(device, shader("output_k_skip"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_skip");
+        m.skipDepth.create(device, shader("skip_depth"), {{Bind::Raw}, N, N, N, N, T}, false, false, "skip_depth", true);
+    }
     if (fileExists(directory + "/tok_k.dxil")) m.tok.create(device, shader("tok_k"), outputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "tok_k");
     if (fileExists(directory + "/exposure_k0.dxil") && fileExists(directory + "/exposure_k1.dxil")) {
         m.exposure[0].create(device, shader("exposure_k0"), exposure0Bindings(), false, false, "exposure_k0");
@@ -375,6 +380,7 @@ struct Engine::Impl {
     InputParams input{}; OutputParams output{};
     ExposureParams exposure{};
     bool exposureOn = false, initialized = false, frameSet = false, reset = false, rgb10 = false, borrowedOutput = false, skipNetwork = false;
+    bool keepDepth = false, depthKept = false; // setSkip: this network frame leaves its depth; the last one did
     bool trim = true;
     bool external = false, frontDone = false;
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
@@ -429,6 +435,17 @@ struct Engine::Impl {
             list->SetComputeRootConstantBufferView(p.ags ? 2 : 1, params->GetGPUVirtualAddress() + off);
         }
         list->Dispatch(x, y, 1);
+    }
+    // A network frame's depth for the skipped frame after it, into the head (UAV state here).
+    void keepSkipDepth(ID3D12GraphicsCommandList* list, UINT table, ID3D12Resource* head) {
+        const Pipeline& p = model.skipDepth;
+        uavBarrier(list);
+        list->SetComputeRootSignature(p.root.Get());
+        list->SetPipelineState(p.state.Get());
+        list->SetComputeRootDescriptorTable(0, heap.gpuHandle(table));
+        list->SetComputeRootUnorderedAccessView(1, head->GetGPUVirtualAddress());
+        list->Dispatch((shape.outputWidth / 2 + 7) / 8, (shape.outputHeight / 2 + 7) / 8, 1);
+        uavBarrier(list);
     }
     // A host that cannot name a fence (submitted(nullptr)) gets its frames retired this many frames later.
     static constexpr uint64_t UnfencedFrames = 16;
@@ -674,7 +691,10 @@ void Engine::setFrame(const FrameTextures& textures, const InputParams& input, c
 }
 
 bool Engine::canSkip() const { return impl->model.outputSkip.state && !impl->rgb10; }
-void Engine::setSkip(bool skip) { impl->skipNetwork = skip && canSkip(); }
+void Engine::setSkip(bool skip, bool keep) {
+    impl->skipNetwork = skip && canSkip() && impl->depthKept && !impl->reset;
+    impl->keepDepth = !impl->skipNetwork && keep && canSkip();
+}
 bool Engine::skipping() const { return impl->skipNetwork; }
 
 void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& profiler) {
@@ -816,6 +836,8 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         auto writable = transition(e.params.Get(), D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, uav);
         list->ResourceBarrier(1, &writable);
     }
+    if (e.keepDepth) e.keepSkipDepth(list, base + Impl::OutputSlot + e.previous * 12, e.main[1].Get());
+    e.depthKept = e.keepDepth;
     if (e.model.srvParamsHead) {
         const D3D12_RESOURCE_BARRIER hb = transition(e.main[1].Get(), uav, srv);
         list->ResourceBarrier(1, &hb);
@@ -958,6 +980,16 @@ void Engine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& pr
     // the external network wrote the head after the front retired on the CPU: this UAV barrier invalidates the caches
     // the final store reads it through
     uavBarrier(list);
+    if (e.keepDepth) {
+        const auto common = D3D12_RESOURCE_STATE_COMMON;
+        auto b0 = transition(e.externalHead, common, uav);
+        list->ResourceBarrier(1, &b0);
+        e.keepSkipDepth(list, base + Impl::OutputSlot + e.previous * 12, e.externalHead);
+        b0 = transition(e.externalHead, uav, srv);
+        list->ResourceBarrier(1, &b0);
+        exit.push_back(transition(e.externalHead, srv, common));
+    }
+    e.depthKept = e.keepDepth;
     if (e.model.tok.state) {
         const auto lb = e.shape.layers[0];
         e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * 12, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,

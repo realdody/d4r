@@ -159,4 +159,14 @@ struct KGamePlan {
 };
 KGamePlan planKGameFrame(const Shape& shape, const FrameSettings& settings, bool hasDirectOrigins, KGameRect color,
                          KGameRect motion, KGameRect depth, KGameRect output, bool gameExposure, uint32_t& evaluation);
+
+// Preset K frame skip (lossy): the network every other frame. Starts from D4R_ENGINE_K_SKIP; may be switched at any
+// time from any thread, and takes effect with the next frame recorded.
+void setFrameSkip(bool on);
+bool frameSkip();
+// What the last frame recorded with frame skip on found: nothing yet, skipping, or unable to (the model folder lacks the
+// frame's _skip output shader, or in D3D12 the output is packed RGB10A2).
+enum class FrameSkipState { Unseen, Active, Unavailable };
+FrameSkipState frameSkipState();
+void reportFrameSkip(bool able); // by the adapters, for each frame recorded with frame skip on
 } // namespace d4r

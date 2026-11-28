@@ -1,5 +1,6 @@
 #include "k_frame.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -9,7 +10,33 @@
 #include <sstream>
 #include <stdexcept>
 
+#ifdef _WIN32
+extern "C" __declspec(dllimport) unsigned long __stdcall GetEnvironmentVariableA(const char*, char*, unsigned long);
+#endif
+
 namespace d4r {
+namespace {
+// D4R_ENGINE_K_SKIP, which the shim may export from d4r.ini (the C runtime's getenv may not see that)
+bool skipFromEnvironment() {
+#ifdef _WIN32
+    char value[32] = {};
+    const unsigned long n = GetEnvironmentVariableA("D4R_ENGINE_K_SKIP", value, sizeof(value));
+    return n != 0 && n < sizeof(value) && std::strtoul(value, nullptr, 10) != 0;
+#else
+    const char* v = std::getenv("D4R_ENGINE_K_SKIP");
+    return v && std::strtoul(v, nullptr, 10) != 0;
+#endif
+}
+std::atomic<bool>& skipSwitch() {
+    static std::atomic<bool> on{skipFromEnvironment()};
+    return on;
+}
+std::atomic<FrameSkipState> skipState{FrameSkipState::Unseen};
+} // namespace
+void setFrameSkip(bool on) { skipSwitch() = on; skipState = FrameSkipState::Unseen; }
+bool frameSkip() { return skipSwitch(); }
+FrameSkipState frameSkipState() { return skipState; }
+void reportFrameSkip(bool able) { skipState = able ? FrameSkipState::Active : FrameSkipState::Unavailable; }
 static_assert(sizeof(InputParams) == 128);
 static_assert(sizeof(OutputParams) == 188);
 static_assert(offsetof(OutputParams, expo) == 148);

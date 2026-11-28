@@ -105,7 +105,7 @@ public:
     // Frame skip (D4R_ENGINE_K_SKIP): the next recording runs no network and shades with the last head. Only with a
     // package that has output_k_skip.dxil, and not for packed outputs; canSkip says so after setFrame.
     bool canSkip() const;
-    void setSkip(bool skip);
+    void setSkip(bool skip, bool keep); // keep: frame skip is on, so a network frame leaves its depth
     bool skipping() const;
     void recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& profiler = {});
     // The external network's halves, as the Vulkan Engine::recordFront/recordBack: the front (setup, exposure and the

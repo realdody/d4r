@@ -623,6 +623,29 @@ void main()
         precise const float chk = fma(sig, hist.b, fma(hist.r, hist.g, fma(Hq.x, Hq.y, Hq.z * Hq.w)));
         noHist = noHist || !(abs(chk) < uintBitsToFloat(0x7F800000u));
     }
+#if K_SKIP
+    // Just uncovered: something around where this pixel was a frame ago (skip_depth.comp left the nearest depth there in
+    // the head) lay clearly in front of everything around it now. That history may show what was in the way, down to
+    // the edge pixels of its outline.
+    if (!noHist && !displayMv)
+    {
+#ifdef D4R_HLSL
+        const float before = f16tof32(head_b.Load((hbaseQ + 2u) * 2u) & 0xffffu);
+#else
+        const float before = float(head.h[hbaseQ + 2u]);
+#endif
+        const vec2 nr = pc * p.near2rnd + p.rndOffs;
+        const ivec2 at = ivec2(floor(nr)) - t0;
+        float now = -1e30;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const float d = tileD[TI(at.y + dy, at.x + dx)];      // regular depth is negated there
+                now = max(now, (p.flags & 2u) != 0u ? 1.0 + d : d);
+            }
+        noHist = before > now * 1.2 + 1e-5;
+    }
+#endif
     const float s1 = noHist ? 1.0 : sig, ha = noHist ? 1.0 : hist.a;
     precise const float f343 = fma(s1, 1.0 - ha, ha);
     precise const float f344 = fma(ha, 1.0 - s1 * s1, s1 * s1);

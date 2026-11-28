@@ -207,6 +207,7 @@ struct Pipeline {
     // K's input, output and exposure stages: the same shader with CANONICAL_INPUT (specialization constant 7)
     // false, for frames that do not take the conversion (no conversion code at all): see FrameFlagCanonicalColor
     VkPipeline f16Inputs = VK_NULL_HANDLE;
+    std::unique_ptr<Pipeline> skip; // an output stage's variant for a frame without the network (same bindings)
     ~Pipeline() {
         if (f16Inputs) vkDestroyPipeline(device, f16Inputs, nullptr);
         if (handle) vkDestroyPipeline(device, handle, nullptr);
@@ -315,6 +316,7 @@ struct Model::Impl {
     std::array<std::array<uint32_t, 7>, KLayers> phaseZ{};
     std::array<bool, KLayers> split{};
     Pipeline input, output, outputRgb10, outputRgba8, outputR11, outputRgba32, outputBgra8, outputE5;
+    Pipeline skipDepth; // frame skip: a network frame's depth into the head (skip_depth.comp)
     // the final-store pipeline for a borrowed output texture of this format; null when none is packaged
     const Pipeline* outputFor(VkFormat format) const {
         const Pipeline* p = format == VK_FORMAT_R16G16B16A16_SFLOAT ? &output :
@@ -436,6 +438,20 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
         {&m.outputBgra8, "output_k_store_bgra8"}, {&m.outputE5, "output_k_store_e5b9g9r9"}};
     for (const auto& [pipeline, name] : copyStores)
         if (exists(outputFile(name))) pipeline->create(device, outputFile(name), {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+    // frame skip: each final store's variant for a frame without the network, where the package has it
+    for (Pipeline* store : {&m.output, &m.outputRgb10, &m.outputRgba8, &m.outputR11, &m.outputRgba32, &m.outputBgra8, &m.outputE5}) {
+        const char* name = store == &m.output ? "output_k" : store == &m.outputRgb10 ? "output_k_rgb10" :
+            store == &m.outputRgba8 ? "output_k_store_rgba8" : store == &m.outputR11 ? "output_k_store_r11g11b10" :
+            store == &m.outputRgba32 ? "output_k_store_rgba32f" : store == &m.outputBgra8 ? "output_k_store_bgra8" :
+            "output_k_store_e5b9g9r9";
+        if (!store->handle) continue;
+        std::string file = outputFile(name);
+        file.insert(file.size() - 4, "_skip");
+        if (!exists(file)) continue;
+        store->skip = std::make_unique<Pipeline>();
+        store->skip->create(device, file, {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
+    }
+    if (exists(directory + "/skip_depth.spv")) m.skipDepth.create(device, directory + "/skip_depth.spv", {b,t,b}, stageWave, cache);
     if (exists(directory + "/exposure_k0.spv") && exists(directory + "/exposure_k1.spv")) {
         m.exposure[0].create(device, directory + "/exposure_k0.spv", {b,t,b}, wave, cache, 0, nullptr, true);
         const std::string update = directory + (m.accuracyStages && exists(directory + "/exposure_k1_accuracy.spv")
@@ -489,6 +505,8 @@ struct Engine::Impl {
     std::array<VkDescriptorSet, KLayers> phaseSets{};   // split layers: the six bindings + the scratch buffer
     Buffer scratch;
     std::array<VkDescriptorSet, 2> inputSets{}, outputSets{};
+    VkDescriptorSet depthSet = VK_NULL_HANDLE;
+    bool keepDepth = false, depthKept = false; // setSkip: this network frame leaves its depth; the last one did
     VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
     unsigned previous = 0;
     bool initialized = false, frameSet = false, reset = false, windowsChanged = false;
@@ -497,6 +515,7 @@ struct Engine::Impl {
     bool external = false;   // the caller owns the token and head buffers; the layers run outside
     bool trim = true;        // only the windows the results depend on (kLayerGroups)
     bool frontDone = false;  // recordFront has run and recordBack is due
+    bool skipNetwork = false; // setSkip: this frame runs neither the input stage nor the network
     // Recorded into each frame's command buffer, so a frame still queued on the GPU keeps its own values.
     InputParams input{}; OutputParams output{};
     struct Bindings {
@@ -504,6 +523,7 @@ struct Engine::Impl {
         FrameOutput finalOutput{};
         VkDescriptorPool pool = VK_NULL_HANDLE; // the initial binding uses Impl::pool
         std::array<VkDescriptorSet, 2> input{}, output{};
+        VkDescriptorSet depth = VK_NULL_HANDLE;
         VkDescriptorSet exposure = VK_NULL_HANDLE;
         VkDescriptorSet exposureUpdate = VK_NULL_HANDLE; // the exposure state update (pass 1), per binding
     };
@@ -555,9 +575,9 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         e.skip[i].create(d, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         e.activations += e.skip[i].size;
     }
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, e.external ? 16u : 96u + 7u * KLayers}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, e.external ? 18u : 98u + 7u * KLayers}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 25}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = e.external ? 6u : 17u + KLayers; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
+    pi.maxSets = e.external ? 7u : 18u + KLayers; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
     for (unsigned i = 0; i < KLayers && !e.external; ++i) {
         e.layerParams[i].create(d, sizeof(LayerParams), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
@@ -706,11 +726,12 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
         if (e.bindings.empty()) {
             binding.input = e.inputSets; binding.output = e.outputSets; binding.exposure = e.exposureSets[0];
             binding.exposureUpdate = e.exposureSets[1];
+            if (e.model.skipDepth.handle) binding.depth = descriptorSet(dev, e.pool, e.model.skipDepth.descriptors);
         } else {
-            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 24},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 24}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 26},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 25}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            info.maxSets = 6; info.poolSizeCount = 3; info.pPoolSizes = sizes;
+            info.maxSets = 7; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &binding.pool));
         }
         // Only new descriptor sets are written. Existing command buffers retain their original textures.
@@ -754,6 +775,12 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
                 bindImage(dev, out, 8, dest.feature.storage);
                 bindImage(dev, out, 9, finalOutput.view ? finalOutput.view : e.finalCopy->storage);
             }
+            if (e.model.skipDepth.handle) {
+                if (binding.pool) binding.depth = descriptorSet(dev, binding.pool, e.model.skipDepth.descriptors);
+                bindBuffer(dev, binding.depth, 0, e.outParams);
+                bindImage(dev, binding.depth, 1, images.depth, e.nearest, images.depthLayout);
+                bindBuffer(dev, binding.depth, 2, e.main[1]);
+            }
             e.bindings.push_back(binding);
         } catch (...) {
             if (binding.pool) vkDestroyDescriptorPool(dev, binding.pool, nullptr);
@@ -761,13 +788,20 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
         }
         found = e.bindings.end() - 1;
     }
-    e.inputSets = found->input; e.outputSets = found->output;
+    e.inputSets = found->input; e.outputSets = found->output; e.depthSet = found->depth;
     e.exposureSets[0] = found->exposure;
     e.exposureSets[1] = found->exposureUpdate;
     e.finalStore = finalOutput.view ? e.model.outputFor(finalOutput.format) : ownStore.store ? ownStore.store : &e.model.output;
     e.reset = (input.flags & FrameFlagReset) != 0; e.frameSet = true;
+    e.skipNetwork = false;
     e.f16Inputs = (input.flags & (FrameFlagCanonicalColor | FrameFlagCanonicalMotion)) == 0;
 }
+bool Engine::canSkip() const { return impl->finalStore && impl->finalStore->skip && impl->model.skipDepth.handle; }
+void Engine::setSkip(bool skip, bool keep) {
+    impl->skipNetwork = skip && canSkip() && impl->depthKept && !impl->reset;
+    impl->keepDepth = !impl->skipNetwork && keep && canSkip();
+}
+bool Engine::skipping() const { return impl->skipNetwork; }
 void Engine::recordFrame(VkCommandBuffer cb) {
     recordFrame(cb, {});
 }
@@ -806,14 +840,16 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
     }
     mark(2);
     auto base = e.shape.layers[0];
-    dispatch(cb, e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
+    if (!e.skipNetwork)
+        dispatch(cb, e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
     mark(3);
     const auto groups = kLayerGroups(e.shape, e.trim);
     const unsigned layers = kRecordedLayers();
     for (unsigned i = 0; i < layers; ++i) {
         memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                       VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
-        if (e.model.split[i] && e.scratch.handle) {
+        if (e.skipNetwork) {
+        } else if (e.model.split[i] && e.scratch.handle) {
             const auto& ph = e.model.phases[i];
             bool first = true;
             for (unsigned k = 0; k < 7; ++k) {
@@ -827,8 +863,13 @@ void Engine::recordFrame(VkCommandBuffer cb, const FrameProfiler& profiler) {
             dispatch(cb, e.model.network[i], e.layerSets[i], groups[i][0], groups[i][1]);
         mark(4 + i);
     }
-    memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
-    dispatch(cb, *e.finalStore, e.outputSets[e.previous],
+    memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+    if (e.keepDepth) {   // after the head is written
+        dispatch(cb, e.model.skipDepth, e.depthSet, (e.shape.outputWidth / 2 + 7) / 8, (e.shape.outputHeight / 2 + 7) / 8);
+        memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    e.depthKept = e.keepDepth;
+    dispatch(cb, e.skipNetwork ? *e.finalStore->skip : *e.finalStore, e.outputSets[e.previous],
              (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs);
     mark(4 + KLayers);
     memoryBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -867,7 +908,8 @@ void Engine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
     }
     stamp(); // exposure
     auto base = e.shape.layers[0];
-    dispatch(cb, e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
+    if (!e.skipNetwork)
+        dispatch(cb, e.model.input, e.inputSets[e.previous], uint32_t(base.w) / 8, uint32_t(base.h) / 8, e.f16Inputs);
     stamp(); // input
     memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     e.frontDone = true;
@@ -882,7 +924,12 @@ void Engine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) 
     uint32_t query = first;
     auto stamp = [&] { if (stamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, query++); };
     stamp(); // before the final store
-    dispatch(cb, *e.finalStore, e.outputSets[e.previous],
+    if (e.keepDepth) {
+        dispatch(cb, e.model.skipDepth, e.depthSet, (e.shape.outputWidth / 2 + 7) / 8, (e.shape.outputHeight / 2 + 7) / 8);
+        memoryBarrier(cb, compute, compute, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    e.depthKept = e.keepDepth;
+    dispatch(cb, e.skipNetwork ? *e.finalStore->skip : *e.finalStore, e.outputSets[e.previous],
              (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16, e.f16Inputs);
     memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
     stamp(); // after the final store

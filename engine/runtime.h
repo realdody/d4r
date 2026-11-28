@@ -117,6 +117,12 @@ public:
     // two stamps, the first before the store). The caller runs the network on the GPU between the two parts.
     void recordFront(VkCommandBuffer command, VkQueryPool stamps = VK_NULL_HANDLE, uint32_t first = 0);
     void recordBack(VkCommandBuffer command, VkQueryPool stamps = VK_NULL_HANDLE, uint32_t first = 0);
+    // Frame skip (lossy), after setFrame: this frame runs neither the input stage nor the network and reconstructs from
+    // the head the last frame left. Ignored on a reset or without the output stage's _skip variant (canSkip). With an
+    // external network the caller must not run it for a frame that skipping() reports.
+    bool canSkip() const;
+    void setSkip(bool skip, bool keep); // keep: frame skip is on, so a network frame leaves its depth
+    bool skipping() const;
     VkImage outputImage() const; // GENERAL, ready for a transfer read after recordFrame
     // The frame's image holds the destination's bits, for vkCmdCopyImage; otherwise it is RGBA16F, for a blit (or read)
     bool outputCopyIsRaw() const;

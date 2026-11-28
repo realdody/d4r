@@ -1,0 +1,65 @@
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+// Frame skip (output_k.comp K_SKIP): what a frame without the network needs of the frame before it to see what has just
+// been uncovered. Runs on network frames while frame skip is on. For each 2x2 sub-block of output pixels it leaves the
+// nearest depth around it in word 2 of that sub-block's head values, which the output stage does not read.
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef D4R_HLSL
+struct Params
+#else
+layout(set = 0, binding = 0, std430) readonly buffer Params
+#endif
+{
+    // output_k.comp's block
+    vec2 out2rnd, rndOffs;
+    vec2 near2rnd, sub2rnd;
+    vec2 out2tok;
+    vec2 mvScale, mvOffs;
+    vec2 invOut, invOutValid;
+    ivec2 colOrigin, colMax, depOrigin, depMax, mvOrigin, mvMax, outOrigin, outSize;
+    int tokW, tokH;
+    uint flags;
+    float expo, expoRatio;
+    float sharp, minAlpha, alphaThr;
+    float lutScale, kA, kB, c184, c186;
+}
+#ifdef D4R_HLSL
+;
+ByteAddressBuffer p_buf : register(t0);
+static Params p;
+#define D4R_HLSL_INIT_CALL p = p_buf.Load<Params>(0);
+D4R_SAMPLER(depthTex, t5, s5)
+RWByteAddressBuffer head_w : register(u0, space1);
+#else
+p;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+layout(set = 0, binding = 2, std430) buffer Head { float16_t h[]; } head;
+#endif
+
+void main()
+{
+    const ivec2 block = ivec2(gl_GlobalInvocationID.xy);       // sub-block: output pixel / 2
+    if (block.x * 2 >= p.outSize.x || block.y * 2 >= p.outSize.y || (p.flags & 4u) != 0u)
+        return;
+    const vec2 at = vec2(block * 2 + 1) * p.near2rnd + p.rndOffs;
+    const ivec2 c = ivec2(floor(at));
+    float nearest = -1e30;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const ivec2 g = c + ivec2(dx, dy);
+            const ivec2 t = ivec2(g.x <= 0 ? p.depOrigin.x : min(g.x + p.depOrigin.x, p.depMax.x),
+                                  g.y <= 0 ? p.depOrigin.y : min(g.y + p.depOrigin.y, p.depMax.y));
+            const float d = texelFetch(depthTex, t, 0).r;
+            const float n = (p.flags & 2u) != 0u ? 1.0 - d : d;   // larger = nearer
+            nearest = max(nearest, n);
+        }
+    const uint at40 = ((uint(block.y) >> 1u) * uint(p.tokW) + (uint(block.x) >> 1u)) * 40u
+                      + ((uint(block.y) & 1u) * 2u + (uint(block.x) & 1u)) * 10u + 2u;
+#ifdef D4R_HLSL
+    head_w.Store<float16_t>(at40 * 2u, float16_t(nearest));
+#else
+    head.h[at40] = float16_t(nearest);
+#endif
+}

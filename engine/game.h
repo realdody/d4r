@@ -53,6 +53,10 @@ public:
     // caller orders them (the shim splits the game's command list there).
     void recordFront(VkCommandBuffer command, const GameFrame& frame);
     void recordBack(VkCommandBuffer command, const GameFrame& frame);
+    // Frame skip (lossy, setFrameSkip): only for a caller that asks, because with an external network it must then
+    // leave the network out of a frame for which skipsNetwork() says so (after record or recordFront).
+    void allowSkip();
+    bool skipsNetwork() const;
     // Debug: copies the three histories each of the first `frames` evaluations writes (at most 8) into host memory and
     // writes them as DIR/hist-{color,luma,feature}-N.bin when this object is destroyed.
     void enableHistoryDump(const std::string& directory, uint32_t frames);

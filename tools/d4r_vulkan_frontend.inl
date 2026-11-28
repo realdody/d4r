@@ -1584,6 +1584,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
                 state.k = std::make_unique<d4r::GameUpscaler>(*model, g_vk.physical, g_vk.device, feature.outWidth,
                                                               feature.outHeight, feature.outWidth, feature.outHeight,
                                                               state.kVkHip ? &external : nullptr);
+                state.k->allowSkip();
                 logf("native Vulkan engine (K): feature %u runs preset K in the game's command buffer (%ux%u -> %ux%u), "
                      "network on %s", feature.handle.Id, params.renderWidth, params.renderHeight, feature.outWidth,
                      feature.outHeight, state.kVkHip ? "vkhip" : "Vulkan");
@@ -1593,7 +1594,8 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
             if (state.kVkHip)
             {
                 state.k->recordFront(cmd, game);
-                state.kVkHip->record(cmd, game.settings.reset);
+                if (!state.k->skipsNetwork())
+                    state.kVkHip->record(cmd, game.settings.reset);
                 state.k->recordBack(cmd, game);
             }
             else
