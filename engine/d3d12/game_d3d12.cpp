@@ -1,5 +1,6 @@
 #include "game_d3d12.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <stdexcept>
 #include <utility>
@@ -74,12 +75,24 @@ bool gameOutputTexture(ID3D12Device* device, const GameTexture& t, const Model& 
     return true;
 }
 
+namespace {
+std::atomic<bool>& skipSwitch() {
+    static std::atomic<bool> on{std::getenv("D4R_ENGINE_K_SKIP") && std::atoi(std::getenv("D4R_ENGINE_K_SKIP"))};
+    return on;
+}
+std::atomic<FrameSkipState> skipState{FrameSkipState::Unseen};
+} // namespace
+void setFrameSkip(bool on) { skipSwitch() = on; skipState = FrameSkipState::Unseen; }
+bool frameSkip() { return skipSwitch(); }
+FrameSkipState frameSkipState() { return skipState; }
+
 struct GameUpscaler::Impl {
     Model& model;
     Shape shape;
     Engine engine;
     uint32_t maxWidth, maxHeight;
     uint32_t frames = 0;
+    bool skipped = true, skipNow = false;      // frame skip: `frames` counts network frames only
     bool external = false;
     std::vector<D3D12_RESOURCE_BARRIER> exit;   // recordFront's: the textures' states, restored by recordBack
     // D4R_K_DIRECT_INPUTS=0: the game's colour, motion and depth, copied into the engine's own textures when the
@@ -164,10 +177,14 @@ void GameUpscaler::Impl::prepare(const GameFrame& frame, std::vector<D3D12_RESOU
         frame.output.resource == frame.depth.resource)
         throw std::runtime_error("input/output texture aliasing is not supported");
     const bool gameExposure = frame.exposure.resource != nullptr;
+    // never two in a row, never on a reset (the engine refuses packed outputs and packages without the shader)
+    const bool skipping = frameSkip();
+    g.skipNow = skipping && !g.skipped && !frame.settings.reset;
+    uint32_t held = g.frames;
     // every texture is read where it is, so every rectangle is direct
     auto plan = planKGameFrame(g.shape, frame.settings, g.model.hasDirectOrigins(), {true, frame.color.x, frame.color.y},
                                {true, frame.motion.x, frame.motion.y}, {true, frame.depth.x, frame.depth.y},
-                               {true, frame.output.x, frame.output.y}, gameExposure, g.frames);
+                               {true, frame.output.x, frame.output.y}, gameExposure, g.skipNow ? held : g.frames);
     // the game's states to the engine's and back (a resource listed twice, such as colour and exposure, once)
     std::vector<ID3D12Resource*> seen;
     auto transition = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -219,6 +236,14 @@ void GameUpscaler::Impl::prepare(const GameFrame& frame, std::vector<D3D12_RESOU
     // setFrame validates everything before a command is recorded
     g.engine.setFrame(textures, plan.params.input, plan.params.output, &plan.windows, plan.exposureOn ? &plan.exposure : nullptr,
                       FrameOutput{frame.output.resource, frame.output.format});
+    g.engine.setSkip(g.skipNow);
+    if (skipping)
+        skipState = g.engine.canSkip() ? FrameSkipState::Active : FrameSkipState::Unavailable;
+    if (g.skipNow && !g.engine.skipping()) {   // the network runs after all: it takes this window
+        g.frames = held;
+        g.skipNow = false;
+    }
+    g.skipped = g.skipNow;
 }
 void GameUpscaler::record(ID3D12GraphicsCommandList* list, const GameFrame& frame, const FrameProfiler& profiler) {
     if (impl->external) throw std::runtime_error("this upscaler's network is external: record the front and the back");
@@ -238,6 +263,7 @@ void GameUpscaler::recordFront(ID3D12GraphicsCommandList* list, const GameFrame&
     if (!entry.empty()) list->ResourceBarrier(UINT(entry.size()), entry.data());
     impl->engine.recordFront(list, profiler);
 }
+bool GameUpscaler::skipsNetwork() const { return impl->engine.skipping(); }
 void GameUpscaler::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& profiler) {
     impl->engine.recordBack(list, profiler);
     if (!impl->exit.empty()) list->ResourceBarrier(UINT(impl->exit.size()), impl->exit.data());

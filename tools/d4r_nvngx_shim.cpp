@@ -3063,6 +3063,27 @@ void plugin_draw_tab(void*)
     else if (rr_backend() == RrBackend::Fsr && g.ngxInitialized && !fsr_rr_ready())
         api.TextColored(1.0f, 0.75f, 0.2f, 1.0f, fsr_rr_denial_reason());
 
+    api.Section("Super Resolution");
+    bool skip = d4r::dx::frameSkip();
+    if (api.Checkbox("Frame skip (preset K, lossy)", &skip))
+    {
+        d4r::dx::setFrameSkip(skip);
+        api.SetString(g_optiPlugin, "FrameSkip", skip ? "true" : "false");
+        plugin_log(OptiLog_Info, std::string("preset K frame skip: ") + (skip ? "on" : "off"));
+    }
+    api.ItemTooltip("Runs preset K's network on every other frame and reuses its last result in between.\n\n"
+                    "Faster, but not the same picture: expect more ghosting where things uncover background, and\n"
+                    "lights and particles that react a frame late. Frame times alternate between long and short.\n"
+                    "Direct3D 12 games only.\n\n"
+                    "Applies at once; Save INI keeps it ([Plugin.d4r] FrameSkip).");
+    if (skip && d4r::dx::frameSkipState() == d4r::dx::FrameSkipState::Active)
+        api.TextDisabled("Skipping every other frame.");
+    else if (skip && d4r::dx::frameSkipState() == d4r::dx::FrameSkipState::Unavailable)
+        api.TextColored(1.0f, 0.75f, 0.2f, 1.0f,
+                        "Not skipping: needs engine\\k\\output_k_skip.dxil and an output that is not RGB10A2.");
+    else if (skip)
+        api.TextDisabled("No Direct3D 12 preset K frame since it was turned on.");
+
     api.Section("About");
     api.TextDisabled((std::string("d4r runtime ") + D4R_RUNTIME_BUILD_ID).c_str());
 }
@@ -3096,6 +3117,10 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
     if (_stricmp(saved, "dlss") == 0 || _stricmp(saved, "fsr") == 0)
         SetEnvironmentVariableA("D4R_RR_BACKEND", _stricmp(saved, "fsr") == 0 ? "fsr" : "dlss");
 
+    api->GetString(plugin, "FrameSkip", saved, sizeof(saved), "auto");
+    if (_stricmp(saved, "true") == 0 || _stricmp(saved, "false") == 0)
+        d4r::dx::setFrameSkip(_stricmp(saved, "true") == 0);
+
     std::string registered;
     if (OPTI_API_HAS(api, RegisterProvider))
     {
@@ -3107,7 +3132,7 @@ D4R_EXPORT bool OptiPluginInit(const OptiPluginApi* api, OptiPlugin* plugin)
             api->RegisterProvider(plugin, "d4r", OptiProvider_Dlssg, &plugin_dlssg_proc, nullptr))
             registered += " dlss-g";
     }
-    api->RegisterTab(plugin, "d4r", "DLSS on Radeon: Ray Reconstruction denoiser", &plugin_draw_tab, nullptr);
+    api->RegisterTab(plugin, "d4r", "DLSS on Radeon: Ray Reconstruction denoiser, frame skip", &plugin_draw_tab, nullptr);
     plugin_log(OptiLog_Info, "plugin API " + std::to_string(api->version) + ", providers:" +
                                  (registered.empty() ? std::string(" none (OptiScaler too old)") : registered));
     return true;

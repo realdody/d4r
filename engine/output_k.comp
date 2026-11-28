@@ -15,6 +15,10 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_KHR_shader_subgroup_vote : require
 #extension GL_GOOGLE_include_directive : require
+// K_SKIP: the output stage of a frame whose network did not run (D4R_ENGINE_K_SKIP, lossy)
+#ifndef K_SKIP
+#define K_SKIP 0
+#endif
 #ifndef D4R_ACCURACY
 #define OUTPUT_STORE_F32 // the final store takes the f32 result (output_store.glsl); accuracy keeps the CUDA backend's half
 #endif
@@ -397,6 +401,7 @@ void main()
         }
     }
     memoryBarrierShared(); barrier();
+#if !K_SKIP
     // ---------------------------------------------------------------- network outputs of this pixel's 2x2 sub-block
 #ifdef D4R_ACCURACY
     const ivec2 tk = ivec2(vec2(pix) * p.out2tok);
@@ -415,6 +420,7 @@ void main()
     precise const float x2 = x * x;
     const float sig = clamp(x < -3.0 ? 0.0 : x > 3.0 ? 1.0
                           : fma((x * (x2 + 27.0)) / fma(x2, 9.0, 27.0), 0.5, 0.5), 0.0, 1.0);
+#endif
     // ---------------------------------------------------------------- 2. motion
     // Render-resolution vectors come from the nearest diagonal depth neighbour; display-resolution ones belong to the pixel.
     ivec2 mvAt = pix;
@@ -441,6 +447,28 @@ void main()
     const vec2 qv = q * p.invOutValid;
     bool noHist = (p.flags & 1u) != 0u || qv.x < 0.0 || qv.x > 1.0 || qv.y < 0.0 || qv.y > 1.0;
     const vec4 hist = textureLod(histTex, q * p.invOut, 0.0);
+#if K_SKIP
+    // The network did not run: its last head. The weight of the new frame is the larger of the one lying here on screen
+    // and the one where this pixel's content was a frame ago (a disocclusion beside a static occluder stays in place,
+    // one that moves with the picture does not). The filter's shape stays where it is: taken from the old place, it
+    // carries the shape of whatever covered the content there.
+    const uvec2 tkQ = uvec2(clamp(ivec2(floor(q)), ivec2(0), p.outSize - 1)) >> 1u, tkP = uvec2(pix) >> 1u;
+#define SKIP_HEAD(t) ((((t).y >> 1u) & 0x7ffu) * (uint(p.tokW) & 0x3fffu) + ((t).x >> 1u)) * 40u + (((t).y & 1u) * 2u + ((t).x & 1u)) * 10u
+    const uint hbase = SKIP_HEAD(tkP), hbaseQ = SKIP_HEAD(tkQ);
+    float sig = 0.0;
+    for (uint n = 0u; n < 2u; ++n)
+    {
+        const uint hb = n == 0u ? hbase : hbaseQ;
+#ifdef D4R_HLSL
+        const float x = 0.5 * f16tof32(head_b.Load((hb + 8u) * 2u) >> 16u);
+#else
+        const float x = 0.5 * float(head.h[hb + 9u]);
+#endif
+        precise const float x2 = x * x;
+        sig = max(sig, clamp(x < -3.0 ? 0.0 : x > 3.0 ? 1.0
+                             : fma((x * (x2 + 27.0)) / fma(x2, 9.0, 27.0), 0.5, 0.5), 0.0, 1.0));
+    }
+#endif
     // ---------------------------------------------------------------- 3. luma history at the four sub-pixels
     vec4 Hq;
     {
@@ -599,7 +627,37 @@ void main()
     precise const float f343 = fma(s1, 1.0 - ha, ha);
     precise const float f344 = fma(ha, 1.0 - s1 * s1, s1 * s1);
     if (noHist) Hq = vec4(0.0);
+#if K_SKIP
+    vec3 hc = noHist ? vec3(0.0) : hist.rgb;
+    // Beside anything that moves differently, nothing says which history is stale: limit it to the range of the new
+    // samples around the pixel. Not elsewhere, where that would erase detail finer than the render pixels.
+    if (!noHist && !displayMv)
+    {
+        const ivec2 off[4] = {ivec2(-3, 0), ivec2(3, 0), ivec2(0, -3), ivec2(0, 3)};
+        bool edge = false;
+        for (int n = 0; n < 4; ++n)
+        {
+            const vec2 other = texelFetch(motionTex, clampOrigin(mvAt + off[n], p.mvOrigin, p.mvMax), 0).xy;
+            edge = edge || length(p.mvScale * (other - mv)) > 1.0;
+        }
+        if (edge)
+        {
+            const vec2 nr = pc * p.near2rnd + p.rndOffs;
+            const ivec2 at = ivec2(roundHalfAway(nr.x), roundHalfAway(nr.y)) - t0;
+            vec3 lo = vec3(1e30), hi = vec3(-1e30);
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const vec3 s = vec3(loadTileC(TI(at.y + dy, at.x + dx)).xyz);
+                    lo = min(lo, s); hi = max(hi, s);
+                }
+            hc = clamp(hc, lo, hi);
+            Hq = clamp(Hq, vec4(lo.x), vec4(hi.x));
+        }
+    }
+#else
     const vec3 hc = noHist ? vec3(0.0) : hist.rgb;
+#endif
     // ---------------------------------------------------------------- current colour, bilinear from the tile
     // Positions, weights and sums of this part are half floats, as in the reference: the filter below is sensitive
     // to where the samples sit, and half precision moves them by up to 1/64 texel.
@@ -902,6 +960,32 @@ void main()
     // ---------------------------------------------------------------- per-token feature for the next frame's input stage
     if (pix.x < p.tokW && pix.y < p.tokH)
     {
+#if K_SKIP
+        const vec2 tc = vec2(pix * 4) + 2.0;                   // the token's centre, in output pixels
+        ivec2 tmv = pix * 4 + 2;
+        if (!displayMv)
+            tmv = ivec2(floor(tc * p.near2rnd + p.rndOffs + 0.5));
+        const vec2 tm = texelFetch(motionTex, clampOrigin(tmv, p.mvOrigin, p.mvMax), 0).xy;
+        const vec2 was = tc + p.mvScale * (tm + p.mvOffs);
+        const ivec2 tmax = max((p.outSize - 1) / 4, ivec2(0));
+        const vec2 at = clamp(was * 0.25 - 0.5, vec2(0.0), vec2(tmax));
+        const ivec2 a0 = ivec2(floor(at)), a1 = min(a0 + 1, tmax);
+        const vec2 af = at - vec2(a0);
+#define TOKEN_AT(c) (uint((c).y * p.tokW + (c).x) * 40u)
+        const uint tbs[4] = {TOKEN_AT(a0), TOKEN_AT(ivec2(a1.x, a0.y)), TOKEN_AT(ivec2(a0.x, a1.y)), TOKEN_AT(a1)};
+        const float tws[4] = {(1.0 - af.x) * (1.0 - af.y), af.x * (1.0 - af.y), (1.0 - af.x) * af.y, af.x * af.y};
+        vec4 moved = vec4(0.0);
+        for (uint n = 0u; n < 4u; ++n)
+        {
+            const uint tb = tbs[n];
+#define TOKEN_MEAN_AT(s) 0.2 * (float(head.h[tb + s * 10u + 3u]) + float(head.h[tb + s * 10u + 4u]) + float(head.h[tb + s * 10u + 5u]) \
+                               + float(head.h[tb + s * 10u + 6u]) + float(head.h[tb + s * 10u + 7u]))
+            const vec4 one = vec4(TOKEN_MEAN_AT(0u), TOKEN_MEAN_AT(1u), TOKEN_MEAN_AT(2u), TOKEN_MEAN_AT(3u));
+            moved += tws[n] * (one * inversesqrt(dot(one, one) + 1.0));
+        }
+        const bool gone = (p.flags & 1u) != 0u || any(lessThan(was, vec2(0.0))) || any(greaterThan(was, vec2(p.outSize)));
+        imageStore(tokOut, pix, gone ? vec4(0.0) : moved);
+#else
         const uint tb = uint(pix.y * p.tokW + pix.x) * 40u;
         // one precise vector, not filled per component: DXC (1.9, Shader Model 6.9) rejects a precise vector
         // assigned element by element
@@ -916,6 +1000,7 @@ void main()
         norm += 1.0;
         precise const vec4 feature = ms * inversesqrt(norm);
         imageStore(tokOut, pix, feature);
+#endif
     }
 #endif
 }

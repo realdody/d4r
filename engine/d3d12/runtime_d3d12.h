@@ -102,6 +102,11 @@ public:
                   FrameOutput finalOutput = {});
     // Records the frame (no allocation, CPU wait, submission or readback in normal operation); then submitted
     // or discarded. Opt-in D4R_D3D12_CAPTURE_DIR snapshots allocate and read back only when capture-now exists.
+    // Frame skip (D4R_ENGINE_K_SKIP): the next recording runs no network and shades with the last head. Only with a
+    // package that has output_k_skip.dxil, and not for packed outputs; canSkip says so after setFrame.
+    bool canSkip() const;
+    void setSkip(bool skip);
+    bool skipping() const;
     void recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& profiler = {});
     // The external network's halves, as the Vulkan Engine::recordFront/recordBack: the front (setup, exposure and the
     // input stage, which writes the external tokens; submit it and wait on a fence) and the back (the final store,

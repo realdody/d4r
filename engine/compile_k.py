@@ -275,6 +275,10 @@ def build_dxil(index, output, ldr, target='windows'):
                      reconstruction + (['-DD4R_NO_TOKOUT=1', '-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=1']
                                        if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']),
                      wave=64, profile=stage_profile)
+    # the output stage of a frame without the network (D4R_ENGINE_K_SKIP); it writes the recurrent feature itself
+    hlsl_build.build(HERE / 'output_k.comp', output / 'output_k_skip.dxil', ['-DK_SKIP=1'] + out_ldr_define + reconstruction +
+                     (['-DD4R_OUT_SWZ_W=32', '-DD4R_OUT_SWZ_REV=1'] if not vkd3d else ['-DD4R_OUTPUT_WAVE_BRIGHT=1']),
+                     wave=64, profile=stage_profile)
     for stage in '01':
         hlsl_build.build(HERE / 'exposure_k.comp', output / f'exposure_k{stage}.dxil', ['-DPASS=' + stage] + rounding,
                          wave=64 if vkd3d else 32)

@@ -1603,11 +1603,20 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
         if (state.hip != nullptr)
         {
             EngineDxFeature::FlagSlot* flagged = nullptr;
+            bool skipped = false;
             {
                 std::lock_guard<std::mutex> lock(state.mutex);
                 startTiming(kEngineDxStagesKHip, stage_count(kEngineDxStagesKHip));
                 state.upscaler->recordFront(list, game, marks.profiler(1));
-                if (state.hipSpin)
+                skipped = state.upscaler->skipsNetwork();
+                if (skipped)
+                {
+                    // frame skip: the back shades with the last head, in the game's own list
+                    state.upscaler->recordBack(list, marks.profiler(5));
+                    endTiming(list);
+                    state.pending = true;
+                }
+                else if (state.hipSpin)
                 {
                     EngineDxFeature::FlagSlot& slot = state.flagSlots[frame % std::size(state.flagSlots)];
                     slot.state = &state;
@@ -1618,11 +1627,13 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
             }
             // the split's mutex is taken here without state.mutex: the between-parts hook takes them the other way
             ID3D12GraphicsCommandList* back = nullptr;
-            const bool split = flagged != nullptr
+            const bool split = !skipped && (flagged != nullptr
                                    ? native_split_frame(feature, list, frame, engine_dx_hip_flagged, flagged, &back)
-                                   : native_split_frame(feature, list, frame, engine_dx_hip_network, &state, &back);
-            std::lock_guard<std::mutex> lock(state.mutex);
-            if (split)
+                                   : native_split_frame(feature, list, frame, engine_dx_hip_network, &state, &back));
+            std::unique_lock<std::mutex> lock(state.mutex);
+            if (skipped)
+                lock.unlock(); // recorded above
+            else if (split)
             {
                 if (flagged != nullptr)
                     g_hipApi.recordFlagWait(state.hip, back, flagged->frame);
@@ -1639,7 +1650,8 @@ static bool engine_evaluate_d3d12(Feature& feature, ID3D12GraphicsCommandList* l
                 state.upscaler->recordBack(list, marks.profiler(5));
                 endTiming(list);
             }
-            state.pending = true;
+            if (!skipped)
+                state.pending = true;
         }
         else
 #endif

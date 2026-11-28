@@ -209,7 +209,7 @@ struct Model::Impl {
     ComPtr<ID3D12Resource> weights, lut, upload;
     KModelData data;
     std::array<Pipeline, KLayers> network;
-    Pipeline input, output, outputRgb10, tok;
+    Pipeline input, output, outputRgb10, outputSkip, tok;
     std::array<Pipeline, 2> exposure;
     bool uploaded = false, hasExposure = false, layerCbv = false, srvParamsHead = false, srvLayerInputs = false, cbvParams = false, dec0TokOut = false;
     UINT64 layerParamOffset(UINT i) const { return layerCbv ? CbvLayerOffset + i * CbvLayerStride : LayerOffset + i * sizeof(KLayerParams); }
@@ -274,6 +274,7 @@ Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::mak
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "input_k");
     m.output.create(device, shader("output_k"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k");
     if (fileExists(directory + "/output_k_rgb10.dxil")) m.outputRgb10.create(device, shader("output_k_rgb10"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_rgb10");
+    if (fileExists(directory + "/output_k_skip.dxil")) m.outputSkip.create(device, shader("output_k_skip"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_skip");
     if (fileExists(directory + "/tok_k.dxil")) m.tok.create(device, shader("tok_k"), outputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "tok_k");
     if (fileExists(directory + "/exposure_k0.dxil") && fileExists(directory + "/exposure_k1.dxil")) {
         m.exposure[0].create(device, shader("exposure_k0"), exposure0Bindings(), false, false, "exposure_k0");
@@ -373,7 +374,7 @@ struct Engine::Impl {
     FrameCapture* recordingCapture = nullptr;
     InputParams input{}; OutputParams output{};
     ExposureParams exposure{};
-    bool exposureOn = false, initialized = false, frameSet = false, reset = false, rgb10 = false, borrowedOutput = false;
+    bool exposureOn = false, initialized = false, frameSet = false, reset = false, rgb10 = false, borrowedOutput = false, skipNetwork = false;
     bool trim = true;
     bool external = false, frontDone = false;
     ID3D12Resource* externalTokens = nullptr;   // the caller's (an external network's), in COMMON, never transitioned
@@ -672,6 +673,10 @@ void Engine::setFrame(const FrameTextures& textures, const InputParams& input, c
     e.reset = (input.flags & FrameFlagReset) != 0; e.frameSet = true;
 }
 
+bool Engine::canSkip() const { return impl->model.outputSkip.state && !impl->rgb10; }
+void Engine::setSkip(bool skip) { impl->skipNetwork = skip && canSkip(); }
+bool Engine::skipping() const { return impl->skipNetwork; }
+
 void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& profiler) {
     auto& e = *impl;
     if (e.external) throw std::runtime_error("this engine's network is external: record the front and the back");
@@ -772,7 +777,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         }
     }
     const auto lb = e.shape.layers[0];
-    e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
+    if (!e.skipNetwork) e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
                e.model.cbvParams ? InputOffset : UINT64_MAX);
     mark(3);
     if (e.model.layerCbv && !e.model.srvParamsHead) {
@@ -789,7 +794,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             if (i >= 6) lb.push_back(transition(e.skip[10 - i].Get(), uav, srv));
             list->ResourceBarrier(UINT(lb.size()), lb.data());
             const UINT table = (i == KLayers - 1 && e.model.dec0TokOut && e.previous) ? Impl::Dec0AltSlot : (i * Impl::LayerSlots);
-            e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
+            if (!e.skipNetwork) e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
             mark(4 + i);
         }
     } else {
@@ -803,7 +808,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
             }
             list->ResourceBarrier(i >= 6 ? 2u : 1u, ub);
             const UINT table = (i == KLayers - 1 && e.model.dec0TokOut && e.previous) ? Impl::Dec0AltSlot : (i * Impl::LayerSlots);
-            e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
+            if (!e.skipNetwork) e.dispatch(list, e.model.network[i], table, groups[i][0], groups[i][1]);
             mark(4 + i);
         }
     }
@@ -827,7 +832,7 @@ void Engine::recordFrame(ID3D12GraphicsCommandList* list, const FrameProfiler& p
         e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * 12, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
                    e.model.cbvParams ? OutputOffset : UINT64_MAX);
     }
-    e.dispatch(list, e.rgb10 ? e.model.outputRgb10 : e.model.output, base + Impl::OutputSlot + e.previous * 12,
+    e.dispatch(list, e.skipNetwork ? e.model.outputSkip : e.rgb10 ? e.model.outputRgb10 : e.model.output, base + Impl::OutputSlot + e.previous * 12,
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
                e.model.cbvParams ? OutputOffset : UINT64_MAX);
     mark(4 + KLayers);
@@ -923,7 +928,7 @@ void Engine::recordFront(ID3D12GraphicsCommandList* list, const FrameProfiler& p
     }
     mark(2);
     const auto lb = e.shape.layers[0];
-    e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
+    if (!e.skipNetwork) e.dispatch(list, e.model.input, base + Impl::InputSlot + e.previous * 12, UINT(lb.w) / 8, UINT(lb.h) / 8,
                e.model.cbvParams ? InputOffset : UINT64_MAX);
     uavBarrier(list);
     list->ResourceBarrier(UINT(exit.size()), exit.data());
@@ -958,7 +963,7 @@ void Engine::recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& pr
         e.dispatch(list, e.model.tok, base + Impl::OutputSlot + e.previous * 12, (UINT(lb.w) + 7) / 8, (UINT(lb.h) + 7) / 8,
                    e.model.cbvParams ? OutputOffset : UINT64_MAX);
     }
-    e.dispatch(list, e.rgb10 ? e.model.outputRgb10 : e.model.output, base + Impl::OutputSlot + e.previous * 12,
+    e.dispatch(list, e.skipNetwork ? e.model.outputSkip : e.rgb10 ? e.model.outputRgb10 : e.model.output, base + Impl::OutputSlot + e.previous * 12,
                (e.shape.outputWidth + 15) / 16, (e.shape.outputHeight + 15) / 16,
                e.model.cbvParams ? OutputOffset : UINT64_MAX);
     mark(1);
