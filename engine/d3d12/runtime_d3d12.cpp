@@ -275,10 +275,10 @@ Model::Model(ID3D12Device* device, const std::string& directory) : impl(std::mak
     m.input.create(device, shader("input_k"), inputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "input_k");
     m.output.create(device, shader("output_k"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k");
     if (fileExists(directory + "/output_k_rgb10.dxil")) m.outputRgb10.create(device, shader("output_k_rgb10"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_rgb10");
-    // frame skip: both shaders or neither; skip_depth takes the output table's parameters (t0) and depth (t5)
+    // frame skip: both shaders or neither; skip_depth takes the output table's parameters (t0), motion (t4) and depth (t5)
     if (m.srvParamsHead && !m.cbvParams && fileExists(directory + "/output_k_skip.dxil") && fileExists(directory + "/skip_depth.dxil")) {
         m.outputSkip.create(device, shader("output_k_skip"), outputBindings(m.srvParamsHead, m.cbvParams), true, m.cbvParams, "output_k_skip");
-        m.skipDepth.create(device, shader("skip_depth"), {{Bind::Raw}, N, N, N, N, T}, false, false, "skip_depth", true);
+        m.skipDepth.create(device, shader("skip_depth"), {{Bind::Raw}, N, N, N, T, T}, false, false, "skip_depth", true);
     }
     if (fileExists(directory + "/tok_k.dxil")) m.tok.create(device, shader("tok_k"), outputBindings(m.srvParamsHead, m.cbvParams), false, m.cbvParams, "tok_k");
     if (fileExists(directory + "/exposure_k0.dxil") && fileExists(directory + "/exposure_k1.dxil")) {

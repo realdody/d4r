@@ -451,7 +451,7 @@ Model::Model(VkPhysicalDevice physical, VkDevice device, const std::string& dire
         store->skip = std::make_unique<Pipeline>();
         store->skip->create(device, file, {b,t,t,t,t,t,s,s,s,s,b,b}, stageWave, cache, 0, nullptr, true);
     }
-    if (exists(directory + "/skip_depth.spv")) m.skipDepth.create(device, directory + "/skip_depth.spv", {b,t,b}, stageWave, cache);
+    if (exists(directory + "/skip_depth.spv")) m.skipDepth.create(device, directory + "/skip_depth.spv", {b,t,b,t}, stageWave, cache);
     if (exists(directory + "/exposure_k0.spv") && exists(directory + "/exposure_k1.spv")) {
         m.exposure[0].create(device, directory + "/exposure_k0.spv", {b,t,b}, wave, cache, 0, nullptr, true);
         const std::string update = directory + (m.accuracyStages && exists(directory + "/exposure_k1_accuracy.spv")
@@ -575,7 +575,7 @@ Engine::Engine(Model& model, const Shape& shape, const ExternalNetwork* external
         e.skip[i].create(d, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         e.activations += e.skip[i].size;
     }
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, e.external ? 18u : 98u + 7u * KLayers}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 25}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, e.external ? 18u : 98u + 7u * KLayers}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 26}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pi.maxSets = e.external ? 7u : 18u + KLayers; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
@@ -729,7 +729,7 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
             if (e.model.skipDepth.handle) binding.depth = descriptorSet(dev, e.pool, e.model.skipDepth.descriptors);
         } else {
             VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 26},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 25}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 26}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8}};
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
             info.maxSets = 7; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &binding.pool));
@@ -780,6 +780,7 @@ void Engine::setFrame(const FrameImages& images, const InputParams& input, const
                 bindBuffer(dev, binding.depth, 0, e.outParams);
                 bindImage(dev, binding.depth, 1, images.depth, e.nearest, images.depthLayout);
                 bindBuffer(dev, binding.depth, 2, e.main[1]);
+                bindImage(dev, binding.depth, 3, images.motion, e.nearest, images.motionLayout);
             }
             e.bindings.push_back(binding);
         } catch (...) {

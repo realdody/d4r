@@ -195,6 +195,10 @@ float linExpand(float v) { return v * expandK(v); }
 float linCompress(float L) { return L * compressK(L); }
 #endif
 #endif
+#if K_SKIP
+// A motion vector in output pixels, coarsely (square-root steps, +-121 px), as one integer a binary16 holds exactly
+ivec2 skipMotionSteps(vec2 px) { return ivec2(clamp(floor(sign(px) * sqrt(abs(px)) * 2.0 + 0.5), vec2(-22.0), vec2(22.0))); }
+#endif
 ivec2 clampOrigin(ivec2 v, ivec2 origin, ivec2 hi)      // the reference's clamp: origin for v <= 0, else min(v + origin, hi)
 {
     return ivec2(v.x > 0 ? min(v.x + origin.x, hi.x) : origin.x, v.y > 0 ? min(v.y + origin.y, hi.y) : origin.y);
@@ -625,15 +629,19 @@ void main()
     }
 #if K_SKIP
     // Just uncovered: something around where this pixel was a frame ago (skip_depth.comp left the nearest depth there in
-    // the head) lay clearly in front of everything around it now. That history may show what was in the way, down to
-    // the edge pixels of its outline.
+    // the head) lay clearly in front of everything around it now, and moved differently from this pixel. That history
+    // may show what was in the way, down to the edge pixels of its outline. Without the motion condition, jitter alone
+    // triggers this on thin and edge geometry that one frame's samples hit and the next one's miss (it shimmers).
     if (!noHist && !displayMv)
     {
 #ifdef D4R_HLSL
         const float before = f16tof32(head_b.Load((hbaseQ + 2u) * 2u) & 0xffffu);
+        const int moved = int(f16tof32(head_b.Load((hbaseQ + 8u) * 2u) & 0xffffu));
 #else
         const float before = float(head.h[hbaseQ + 2u]);
+        const int moved = int(head.h[hbaseQ + 8u]);
 #endif
+        const ivec2 apart = abs(ivec2(moved / 45, moved % 45) - 22 - skipMotionSteps(p.mvScale * (mv + p.mvOffs)));
         const vec2 nr = pc * p.near2rnd + p.rndOffs;
         const ivec2 at = ivec2(floor(nr)) - t0;
         float now = -1e30;
@@ -643,7 +651,7 @@ void main()
                 const float d = tileD[TI(at.y + dy, at.x + dx)];      // regular depth is negated there
                 now = max(now, (p.flags & 2u) != 0u ? 1.0 + d : d);
             }
-        noHist = before > now * 1.2 + 1e-5;
+        noHist = before > now * 1.2 + 1e-5 && max(apart.x, apart.y) > 1;
     }
 #endif
     const float s1 = noHist ? 1.0 : sig, ha = noHist ? 1.0 : hist.a;

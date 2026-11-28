@@ -3,7 +3,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 // Frame skip (output_k.comp K_SKIP): what a frame without the network needs of the frame before it to see what has just
 // been uncovered. Runs on network frames while frame skip is on. For each 2x2 sub-block of output pixels it leaves the
-// nearest depth around it in word 2 of that sub-block's head values, which the output stage does not read.
+// nearest depth around it in word 2 of that sub-block's head values and the motion of that sample in word 8; the
+// output stage does not read either.
 layout(local_size_x = 8, local_size_y = 8) in;
 #ifdef D4R_HLSL
 struct Params
@@ -29,13 +30,17 @@ layout(set = 0, binding = 0, std430) readonly buffer Params
 ByteAddressBuffer p_buf : register(t0);
 static Params p;
 #define D4R_HLSL_INIT_CALL p = p_buf.Load<Params>(0);
+D4R_SAMPLER(motionTex, t4, s4)
 D4R_SAMPLER(depthTex, t5, s5)
 RWByteAddressBuffer head_w : register(u0, space1);
 #else
 p;
 layout(set = 0, binding = 1) uniform sampler2D depthTex;
 layout(set = 0, binding = 2, std430) buffer Head { float16_t h[]; } head;
+layout(set = 0, binding = 3) uniform sampler2D motionTex;
 #endif
+// A motion vector in output pixels, coarsely (square-root steps, +-121 px), as one integer a binary16 holds exactly
+ivec2 skipMotionSteps(vec2 px) { return ivec2(clamp(floor(sign(px) * sqrt(abs(px)) * 2.0 + 0.5), vec2(-22.0), vec2(22.0))); }
 
 void main()
 {
@@ -45,6 +50,7 @@ void main()
     const vec2 at = vec2(block * 2 + 1) * p.near2rnd + p.rndOffs;
     const ivec2 c = ivec2(floor(at));
     float nearest = -1e30;
+    ivec2 nearestAt = c;
     for (int dy = -1; dy <= 1; ++dy)
         for (int dx = -1; dx <= 1; ++dx)
         {
@@ -53,13 +59,23 @@ void main()
                                   g.y <= 0 ? p.depOrigin.y : min(g.y + p.depOrigin.y, p.depMax.y));
             const float d = texelFetch(depthTex, t, 0).r;
             const float n = (p.flags & 2u) != 0u ? 1.0 - d : d;   // larger = nearer
-            nearest = max(nearest, n);
+            if (n > nearest)
+            {
+                nearest = n;
+                nearestAt = g;
+            }
         }
     const uint at40 = ((uint(block.y) >> 1u) * uint(p.tokW) + (uint(block.x) >> 1u)) * 40u
-                      + ((uint(block.y) & 1u) * 2u + (uint(block.x) & 1u)) * 10u + 2u;
+                      + ((uint(block.y) & 1u) * 2u + (uint(block.x) & 1u)) * 10u;
+    const ivec2 m = ivec2(nearestAt.x <= 0 ? p.mvOrigin.x : min(nearestAt.x + p.mvOrigin.x, p.mvMax.x),
+                          nearestAt.y <= 0 ? p.mvOrigin.y : min(nearestAt.y + p.mvOrigin.y, p.mvMax.y));
+    const ivec2 steps = skipMotionSteps(p.mvScale * (texelFetch(motionTex, m, 0).xy + p.mvOffs)) + 22;
+    const float moved = float(steps.x * 45 + steps.y);
 #ifdef D4R_HLSL
-    head_w.Store<float16_t>(at40 * 2u, float16_t(nearest));
+    head_w.Store<float16_t>((at40 + 2u) * 2u, float16_t(nearest));
+    head_w.Store<float16_t>((at40 + 8u) * 2u, float16_t(moved));
 #else
-    head.h[at40] = float16_t(nearest);
+    head.h[at40 + 2u] = float16_t(nearest);
+    head.h[at40 + 8u] = float16_t(moved);
 #endif
 }
