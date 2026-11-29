@@ -119,6 +119,10 @@ On Linux the shim keeps the game's inputs and output in VRAM through vkd3d-proto
 | `patches/` | ZLUDA, vkd3d-proton and OptiScaler patches |
 | `scripts/`, `config/`, `packaging/`, `docs/` | build/launch scripts, the developer `d4r.ini`, release files, documentation |
 
+## Credits
+
+The frame skip idea comes from cyboman's FSR 4 shader performance overrides, which also contributes testing and fixes: https://github.com/zgauthier2000/fsr4-shader-performance-overrides
+
 ## Star History
 
 <a href="https://www.star-history.com/?type=date&repos=countervolts%2Fd4r">

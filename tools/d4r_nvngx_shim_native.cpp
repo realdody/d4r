@@ -888,6 +888,7 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
             feature.engineM = std::make_unique<d4r::GameUpscalerM>(*model, g_vk.physical, g_vk.device, feature.outWidth,
                                                                    feature.outHeight, capacityWidth, capacityHeight,
                                                                    hip || vkhip ? &external : nullptr);
+            if (vkhip) feature.engineM->allowSkip();   // frame skip, as the Vulkan frontend
             feature.engineMRenderWidth = capacityWidth;
             feature.engineMRenderHeight = capacityHeight;
             logf("engine backend (%s): feature %u runs preset %s in the game's command list (%ux%u -> %ux%u), network on %s, RGB10A2 direct output %d",
@@ -994,13 +995,13 @@ bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12
             {
                 // the wide model's vkhip network (KNetwork::createM)
                 adapter->recordFront(command, game);
-                feature.engineVkHip->record(command, game.reset);
+                if (!adapter->skipsNetwork()) feature.engineVkHip->record(command, game.reset);
                 adapter->recordBack(command, game);
             }
             else if (feature.engineMVkHip && !resizedHip)
             {
                 adapter->recordFront(command, game);
-                feature.engineMVkHip->record(command);
+                if (!adapter->skipsNetwork()) feature.engineMVkHip->record(command);
                 adapter->recordBack(command, game);
             }
             else

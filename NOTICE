@@ -32,6 +32,10 @@ kernels/support/fsr_rr_prepare.comp
     Its diffuse/specular split follows the DLSS-RR to FSR-RR adapter in Zach Hembree's OptiScaler
     branch ffx-denoise-experimental and burak113's continuation (GPL-3.0).
 
+Frame skip (presets K, M and L)
+    The frame skip idea comes from cyboman's FSR 4 shader performance overrides, which also contributes testing
+    and fixes: https://github.com/zgauthier2000/fsr4-shader-performance-overrides
+
 Release zips (scripts/package_release.sh) also bundle binaries of ZLUDA (Apache-2.0 or MIT, with
 LLVM under Apache-2.0 with LLVM exceptions), the patched vkd3d-proton (LGPL-2.1) and OptiScaler
 (https://github.com/optiscaler/OptiScaler, GPL-3.0; its DLL gains one import, d4r_boot.dll, added by

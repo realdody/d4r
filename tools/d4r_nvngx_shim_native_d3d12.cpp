@@ -1833,6 +1833,8 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
                                                                  feature.outWidth, feature.outHeight,
                                                                  feature.outWidth, feature.outHeight,
                                                                  (hip || vkhip) ? &external : nullptr);
+            // frame skip: not on the split route (hip), whose network is dispatched on its own
+            if (vkhip || !hip) feature.engine->allowSkip();
             if (const std::string dump = env_string("D4R_ENGINE_HISTORY_DUMP_DIR"); !dump.empty())
                 feature.engine->enableHistoryDump(dump, env_uint("D4R_VKHIP_DUMP_FRAMES", 4));
             logf("engine backend: feature %u runs preset K in the game's command list (%ux%u -> %ux%u), network on %s",
@@ -1918,7 +1920,7 @@ bool engine_evaluate(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Re
         {
             if (feature.engineVkHip) {
                 feature.engine->recordFront(command, game);
-                feature.engineVkHip->record(command, game.settings.reset);
+                if (!feature.engine->skipsNetwork()) feature.engineVkHip->record(command, game.settings.reset);
                 feature.engine->recordBack(command, game);
             } else feature.engine->record(command, game);
         }
