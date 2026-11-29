@@ -918,8 +918,25 @@ void main()
     const float16_t lo = (hv - float16_t(p.c184)) * float16_t(p.c186), hi = (hv2 - float16_t(p.c184)) * float16_t(p.c186);
     // its packed halves add pairwise first: (c0 + c2) + (c1 + c3)
     precise const float16_t avg = float16_t(0.25) * ((conf.x + conf.z) + (conf.y + conf.w));
+#if K_SKIP
+    float alphaC = float(clamp(fma(avg, hv2 - hi, hi), float16_t(0.0), float16_t(1.0)));
+#else
     const float alphaC = float(clamp(fma(avg, hv2 - hi, hi), float16_t(0.0), float16_t(1.0)));
+#endif
+#if K_SKIP
+    vec4 bl = vec4(clamp(fma(conf, f16vec4(hv - lo), f16vec4(lo)), float16_t(0.0), float16_t(1.0)));
+    // At rest (no motion, nothing beside it moving differently), the new samples get half the weight the network gave
+    // the last frame's: that weight belongs to the last jitter position, and on a converged still picture applying it
+    // to this frame's samples makes edges shimmer (3x: frame-to-frame change 1.43 -> 0.68, every frame 0.58). Freezing
+    // the history entirely (FSR 4 lossy's rest rule) shimmers least but drops every skipped frame's jitter phase.
+    if (!noHist)
+    {
+        const vec2 mpx = p.mvScale * (mv + p.mvOffs);
+        if (!edge && dot(mpx, mpx) < 0.02 * 0.02) { bl *= 0.5; alphaC *= 0.5; }
+    }
+#else
     const vec4 bl = vec4(clamp(fma(conf, f16vec4(hv - lo), f16vec4(lo)), float16_t(0.0), float16_t(1.0)));
+#endif
     if (!(abs(cur.x * F.x * F.y * F.z * F.w) < uintBitsToFloat(0x7F800000u)))
     {
 #if D4R_WIN_OUTPUT
