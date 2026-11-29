@@ -26,6 +26,13 @@ gfx1101 dltss_pwin_dec5_layer -DPOS_NORM_LANE -DPWIN_PACKED_RESIDUAL
 gfx1101 dltss_pwin_dec4_layer -DPOS_NORM_LANE
 gfx1101 dltss_pwin_dec3_layer -DWM_HALF_BPERMUTE -mllvm -amdgpu-set-wave-priority -DPWIN_PK_ELEM
 gfx1101 dltss_pwin_dec1_layer -DPWIN_VEC_FROM_WEIGHTS -DPWIN_QKV_SPLIT
+# gfx1101 (RX 7800 XT, AMD 26.11.2, clang 22 from ROCm's SDK), 2026-11-28: preset M's and L's shared Swin layers
+# without scratch, for vkhip (as above). enc3_tube and dec1 are scratch-free with the sources' gfx11 lines; those of
+# enc1, enc2 and dec2 spill (160, 32 and 92 bytes here). -O3 alone for enc1 (an empty line would keep the source's).
+# d3dhip's preset M output with this set is byte-identical to the release's swin-hip layers.
+gfx1101 rrlite_enc1_4x4 -O3
+gfx1101 rrlite_enc2_4x4 -DSWIN_WAVES_PER_EU=6 -DSWIN_BUFFER_BLOAD_FAST
+gfx1101 rrlite_dec2_4x4 -DSWIN_BUFFER_BLOAD_FAST
 # the other gfx12 targets (gfx1200): the sources' gfx12 lines plus the fix
 gfx12 dltss_pwin_enc0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_VEC_SCALAR -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC
 gfx12 dltss_pwin_dec0_layer -mcumode -DWM_HALF_BPERMUTE -DPWIN_PK_ELEM -DPWIN_PACKED_RESIDUAL -DPOS_HB_SYNC

@@ -92,6 +92,8 @@ struct NativeVkEngineState
     std::unique_ptr<vkhip::KNetwork> kVkHip; // k's network when vkhip took it (outlives k, which uses its buffers)
     std::unique_ptr<d4r::GameUpscaler> k;
     std::unique_ptr<vkhip::MNetwork> mVkHip; // m's network when vkhip took it (outlives m, which uses its buffers)
+    // the same for the f16 "wide" model of a GPU without FP8 (engine_m_vkhip), with L's native stages
+    std::unique_ptr<vkhip::KNetwork> mWide;
     uint32_t mVkHipWidth = 0, mVkHipHeight = 0; // its fixed grid
     std::unique_ptr<d4r::GameUpscalerM> m, mDynamic;
     std::vector<VkEvent> pending, idle; // set at the end of a recording / reusable after it was set
@@ -982,7 +984,7 @@ static bool native_vk_engine_idle(NativeVkEngineState& state)
 static void native_vk_engine_destroy(NativeVkEngineState& state)
 {
     state.k.reset(); state.kVkHip.reset(); // after k, which uses its buffers
-    state.m.reset(); state.mDynamic.reset(); state.mVkHip.reset(); // after m, which uses its buffers
+    state.m.reset(); state.mDynamic.reset(); state.mVkHip.reset(); state.mWide.reset(); // after m, which uses their buffers
     state.r.reset(); state.rVkHip.reset(); // after the denoiser, which records its stages
     for (auto& output : state.rOutputs) g_nativeVkStaging.free(output.second);
     if (state.rView) g_nativeVk.destroyView(g_nativeVk.device, state.rView, nullptr);
@@ -1365,7 +1367,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
     d4r::MModel* modelM = nullptr;
     if (presetM)
     {
-        if (!g_vk.float8) return refuse("the GPU has no VK_EXT_shader_float8 for the FP8 layers");
+        if (!g_vk.float8 && !engine_m_vkhip()) return refuse("the GPU has no VK_EXT_shader_float8 for the FP8 layers");
         std::call_once(g_engineM.once[presetL][ldr], [presetL, ldr] { init_engine_backend_m_variant(presetL, ldr); });
         modelM = g_engineM.models[presetL][ldr].get();
         if (!modelM) return refuse(ldr ? "no LDR model for a game without the HDR flag" : "no model");
@@ -1387,7 +1389,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
 
     // On AMD's driver a new render size cannot go to the Vulkan network: retire this engine (it is destroyed once its
     // recordings have run) and build vkhip for the new size, starting without history
-    if (owner.engine && g_nativeVkLlpc && owner.engine->mVkHip &&
+    if (owner.engine && g_nativeVkLlpc && (owner.engine->mVkHip || owner.engine->mWide) &&
         (params.renderWidth != owner.engine->mVkHipWidth || params.renderHeight != owner.engine->mVkHipHeight))
     {
         logf("native Vulkan engine (%s): render size %ux%u -> %ux%u; rebuilding vkhip for the new size", name,
@@ -1481,15 +1483,27 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
                 const uint32_t height = dynamic ? std::min(feature.outHeight, std::max(feature.height, params.renderHeight)) : params.renderHeight;
                 // vkhip (D4R_ENGINE_VKHIP): M's and L's native layers in this command buffer, on a fixed grid of
                 // this frame's render size; other sizes go to the Vulkan network of mDynamic
-                if (modelM->hasExternalNetworkStages())
+                if (engine_m_vkhip())
+                {
+                    const size_t bytes = static_cast<size_t>(d4r::MEngine::networkBufferBytes(params.renderWidth, params.renderHeight));
+                    state.mWide = create_engine_vkhip_k(g_engineM.directories[presetL][ldr], feature.outWidth, feature.outHeight,
+                        presetL ? static_cast<size_t>(d4r::MEngine::lStageBufferBytes(params.renderWidth, params.renderHeight, false)) : bytes,
+                        presetL ? static_cast<size_t>(d4r::MEngine::lStageBufferBytes(params.renderWidth, params.renderHeight, true)) : bytes,
+                        true, presetL, params.renderWidth, params.renderHeight);
+                    if (!state.mWide)
+                        return releaseEvent(), refuse("vkhip is unavailable; see the vkhip line above");
+                }
+                else if (modelM->hasExternalNetworkStages())
                 {
                     const uint64_t bytes = d4r::MEngine::networkBufferBytes(params.renderWidth, params.renderHeight);
                     state.mVkHip = create_engine_vkhip_net(g_engineM.directories[presetL][ldr], params.renderWidth,
                                                            params.renderHeight, bytes);
                 }
-                if (state.mVkHip)
+                if (state.mVkHip || state.mWide)
                 {
-                    const d4r::ExternalNetwork external = {state.mVkHip->tokens(), state.mVkHip->head()};
+                    const d4r::ExternalNetwork external = state.mWide ?
+                        d4r::ExternalNetwork{state.mWide->tokens(), state.mWide->head()} :
+                        d4r::ExternalNetwork{state.mVkHip->tokens(), state.mVkHip->head()};
                     state.mVkHipWidth = params.renderWidth; state.mVkHipHeight = params.renderHeight;
                     state.m = std::make_unique<d4r::GameUpscalerM>(*modelM, g_vk.physical, g_vk.device, feature.outWidth,
                                                                    feature.outHeight, params.renderWidth,
@@ -1507,12 +1521,13 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
                 }
                 logf("native Vulkan engine (%s): feature %u runs preset %s in the game's command buffer (%ux%u -> %ux%u), network on %s",
                      name, feature.handle.Id, name, params.renderWidth, params.renderHeight, feature.outWidth, feature.outHeight,
-                     state.mVkHip ? "vkhip" : "Vulkan");
+                     state.mVkHip || state.mWide ? "vkhip" : "Vulkan");
             }
             d4r::GameUpscalerM* adapter = state.m.get();
-            const bool vkhipFrame = state.mVkHip && params.renderWidth == state.mVkHipWidth &&
+            const bool vkhip = state.mVkHip || state.mWide;
+            const bool vkhipFrame = vkhip && params.renderWidth == state.mVkHipWidth &&
                 params.renderHeight == state.mVkHipHeight;
-            if (state.mVkHip ? !vkhipFrame :
+            if (vkhip ? !vkhipFrame :
                 params.renderWidth > feature.engineMRenderWidth || params.renderHeight > feature.engineMRenderHeight)
             {
                 if (!state.mDynamic)
@@ -1525,7 +1540,8 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
             if (vkhipFrame)
             {
                 adapter->recordFront(cmd, game);
-                state.mVkHip->record(cmd);
+                if (state.mWide) state.mWide->record(cmd, game.reset);
+                else state.mVkHip->record(cmd);
                 adapter->recordBack(cmd, game);
             }
             else

@@ -261,6 +261,8 @@ bool create_engine_network(Feature& feature, const std::string& directory, const
 void record_engine_input_ready(Feature& feature, VkCommandBuffer command, uint32_t frame);
 void release_engine_input_wait(Feature& feature, uint32_t frame, const char* reason, bool disable);
 void run_engine_network(Feature* feature, int slotIndex, uint32_t frame);
+// presets M and L with their native layers inside Vulkan (engine/vkhip), on RDNA3
+bool engine_m_vkhip();
 std::unique_ptr<vkhip::MNetwork> create_engine_vkhip_net(const std::string& directory, uint32_t renderWidth, uint32_t renderHeight, uint64_t bufferBytes);
 bool engine_evaluate_m(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output, const FrameParams& p, uint32_t frame);
 bool engine_evaluate_e(Feature& feature, ID3D12GraphicsCommandList* list, ID3D12Resource* color, ID3D12Resource* depth, ID3D12Resource* motion, ID3D12Resource* output, ID3D12Resource* exposure, const FrameParams& p, uint32_t frame);
