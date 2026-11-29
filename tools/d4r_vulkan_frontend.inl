@@ -1508,6 +1508,7 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
                     state.m = std::make_unique<d4r::GameUpscalerM>(*modelM, g_vk.physical, g_vk.device, feature.outWidth,
                                                                    feature.outHeight, params.renderWidth,
                                                                    params.renderHeight, &external);
+                    state.m->allowSkip();   // the vkhip network is recorded below, or not on a skipped frame
                     feature.engineMRenderWidth = params.renderWidth; feature.engineMRenderHeight = params.renderHeight;
                 }
                 else if (g_nativeVkLlpc)
@@ -1540,8 +1541,10 @@ static bool native_vk_engine(NativeVkFeature& owner, VkCommandBuffer cmd, void* 
             if (vkhipFrame)
             {
                 adapter->recordFront(cmd, game);
-                if (state.mWide) state.mWide->record(cmd, game.reset);
-                else state.mVkHip->record(cmd);
+                if (!state.m->skipsNetwork()) {
+                    if (state.mWide) state.mWide->record(cmd, game.reset);
+                    else state.mVkHip->record(cmd);
+                }
                 adapter->recordBack(cmd, game);
             }
             else

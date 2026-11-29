@@ -1,0 +1,82 @@
+#version 460
+// Frame skip, presets M and L: the frame without the network. Takes the place of the expansion: the previous frame's
+// per-render-pixel network outputs (recurrent feature, gates, candidate weights, covariance) are carried to this
+// frame's pixels along the motion, with the reprojection dec0_m.comp uses for the feature. Where what the history
+// position showed in the previous frame lay clearly in front of everything around the pixel now, and moved otherwise,
+// the two gates that blend towards the new colour are opened fully: the history there shows what was in the way, which
+// the network would have seen and a carried gate cannot. (Without the motion condition, jitter alone triggers this on
+// thin and edge geometry and it shimmers.)
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef D4R_HLSL
+struct Params
+#else
+layout(set = 0, binding = 0, std430) readonly buffer Params
+#endif
+{
+    // dec0_m.comp's block
+    ivec2 size;
+    int tokW; uint reset;
+    vec2 rndOffs;
+    vec2 rnd2hi;
+    vec2 hiSize;
+    vec2 histOffs;
+    float sigma, rho;
+    vec2 renderInv;
+}
+#ifdef D4R_HLSL
+;
+ByteAddressBuffer p_buf : register(t0);
+static Params p;
+#define D4R_HLSL_INIT_CALL p = p_buf.Load<Params>(0);
+D4R_SAMPLER(mvATex, t1, s1)
+D4R_SAMPLER(featTex, t2, s2)
+D4R_SAMPLER(gateTex, t3, s3)
+D4R_SAMPLER(mixTex, t4, s4)
+D4R_SAMPLER(covTex, t5, s5)
+D4R_SAMPLER(keptTex, t6, s6)
+D4R_SAMPLER(beforeTex, t7, s7)
+RWTexture2D<float4> featOut : register(u8);
+RWTexture2D<float4> gateOut : register(u9);
+RWTexture2D<float4> mixOut : register(u10);
+RWTexture2D<float4> covOut : register(u11);
+#else
+p;
+layout(set = 0, binding = 1) uniform sampler2D mvATex;
+layout(set = 0, binding = 2) uniform sampler2D featTex;     // the previous feature, bilinear
+layout(set = 0, binding = 3) uniform sampler2D gateTex;     // the previous gates, weights and covariance, bilinear
+layout(set = 0, binding = 4) uniform sampler2D mixTex;
+layout(set = 0, binding = 5) uniform sampler2D covTex;
+layout(set = 0, binding = 6) uniform sampler2D keptTex;     // keep_m.comp: this frame's
+layout(set = 0, binding = 7) uniform sampler2D beforeTex;   // keep_m.comp: the previous frame's
+layout(set = 0, binding = 8, rgba8_snorm) uniform writeonly image2D featOut;
+layout(set = 0, binding = 9, rgba8) uniform writeonly image2D gateOut;
+layout(set = 0, binding = 10, rgba8) uniform writeonly image2D mixOut;
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D covOut;
+#endif
+void main()
+{
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= p.size.x || at.y >= p.size.y) return;
+    const vec2 f = (vec2(at) + 0.5 - p.rndOffs) * p.rnd2hi + texelFetch(mvATex, at, 0).xy;
+    // the previous frame's pixel position, in texels; off screen (or after a reset) the pixel's own
+    vec2 texels = vec2(at) + 0.5;
+    const bool inside = p.reset == 0u && all(greaterThanEqual(f, vec2(0.0, 0.0))) && all(lessThanEqual(f, p.hiSize));
+    if (inside)
+        texels = clamp((f / p.hiSize + p.histOffs / vec2(p.size)) * vec2(p.size), vec2(0.5, 0.5), vec2(p.size) - 0.5);
+    const ivec2 extent = textureSize(gateTex, 0);
+    const vec2 uv = texels / vec2(extent);
+    const vec4 feature = inside ? textureLod(featTex, texels / vec2(textureSize(featTex, 0)), 0.0) : vec4(0.0, 0.0, 0.0, 0.0);
+    vec4 gate = textureLod(gateTex, uv, 0.0);
+    if (inside)
+    {
+        const vec3 now = texelFetch(keptTex, at, 0).rgb;
+        const vec3 before = texelFetch(beforeTex, ivec2(texels), 0).rgb;
+        const vec2 apart = abs(before.yz - now.yz) / p.rnd2hi;     // render pixels
+        if (before.x > now.x * 1.2 + 1e-5 && max(apart.x, apart.y) > 0.75)
+            gate = vec4(gate.x, 1.0, 1.0, gate.w);
+    }
+    imageStore(featOut, at, feature);
+    imageStore(gateOut, at, gate);
+    imageStore(mixOut, at, textureLod(mixTex, uv, 0.0));
+    imageStore(covOut, at, textureLod(covTex, uv, 0.0));
+}

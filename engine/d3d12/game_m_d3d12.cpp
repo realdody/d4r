@@ -1,4 +1,5 @@
 #include "game_m_d3d12.h"
+#include "../k_frame.h"
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
@@ -57,6 +58,7 @@ GameUpscalerM::~GameUpscalerM() = default;
 void GameUpscalerM::record(ID3D12GraphicsCommandList* list, const GameFrameM& frame, const FrameProfiler& profiler) {
     auto& g = *impl;
     std::vector<D3D12_RESOURCE_BARRIER> entry, exit;
+    if (frameSkip()) reportFrameSkip(false);   // this engine (FP8 WMMA, RDNA 4) has no frame skip
     prepareFrame(g.engine, entry, exit, frame);
     if (!entry.empty()) list->ResourceBarrier(UINT(entry.size()), entry.data());
     g.engine.recordFrame(list, profiler);

@@ -265,6 +265,8 @@ def main():
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'rgba8'), ('OUTPUT_R11G11B10', 'r11g11b10'),
                           ('OUTPUT_RGBA32F', 'rgba32f'), ('OUTPUT_BGRA8', 'bgra8'), ('OUTPUT_E5B9G9R9', 'e5b9g9r9')):
         glsl('down_m.comp', f'down_m_wide_{store}.spv', ['-DWIDE_STORE=1', f'-D{define}=1'] + (['-DLDR=1'] if a.ldr else []))
+    glsl('keep_m.comp', 'keep_m.spv')     # frame skip (MEngine::setSkip)
+    glsl('carry_m.comp', 'carry_m.spv')
     # the network, input and expansion stages for GPUs without cooperative matrices or FP8 (RDNA2): v_dot2 on the
     # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM), the relaxed build's arithmetic
     for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name))
@@ -401,6 +403,8 @@ def compile_l(a, one, R):
     for define, store in (('OUTPUT_RGB10', 'rgb10'), ('OUTPUT_RGBA8', 'rgba8'), ('OUTPUT_R11G11B10', 'r11g11b10'),
                           ('OUTPUT_RGBA32F', 'rgba32f'), ('OUTPUT_BGRA8', 'bgra8'), ('OUTPUT_E5B9G9R9', 'e5b9g9r9')):
         glsl('down_m.comp', f'down_m_wide_{store}.spv', ['-DWIDE_STORE=1', f'-D{define}=1'] + ldr)
+    glsl('keep_m.comp', 'keep_m.spv')     # frame skip (MEngine::setSkip)
+    glsl('carry_m.comp', 'carry_m.spv')
     if a.hip:
         package_hip(a, Ps)
         # the stages' weights as NGX uploads them, and their native kernels (kernels/tex/enc0l_net.hip, dec0l_net.hip),

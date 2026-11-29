@@ -749,7 +749,16 @@ static bool engine_evaluate_d3d12_m_rdna3(Feature& feature, d4r::dx::rdna3::MMod
             else state.upscalerRdna3->record(list, game, marks.profiler(1));
         }
 #ifdef D4R_ENGINE_D3DHIP
-        if (hip)
+        if (hip && state.upscalerRdna3->skipsNetwork())
+        {
+            // frame skip: no network, so no split; the back right behind the front
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.upscalerRdna3->recordBack(list, marks.profiler(1));
+            engine_dx_end_timing(state, timing, list);
+            state.pendingJitter[0] = p.jitterX; state.pendingJitter[1] = p.jitterY;
+            state.pending = true;
+        }
+        else if (hip)
         {
             // as engine_evaluate_d3d12_m: the split's mutex without state.mutex (the between-parts hook takes them the other way)
             ID3D12GraphicsCommandList* back = nullptr;

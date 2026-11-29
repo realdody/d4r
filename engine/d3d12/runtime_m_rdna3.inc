@@ -77,6 +77,7 @@ struct MModel::Impl {
     Pipeline lPatch;
     Pipeline input, inputLBlock, expand, headL, post, postQuality, postCompact, down, downRgb10, downRgba8, mergeL;
     Pipeline planes;   // d3dhip: tokens / dec1 to and from the HIP network's plane layout (optional, m_planes.dxil)
+    Pipeline keep, carry;   // frame skip (optional, rdna3/keep_m.dxil and carry_m.dxil)
 };
 std::string MModel::missingShaders(const std::string& directory, bool l) {
     std::string missing;
@@ -181,6 +182,11 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     if (m.l) m.mergeL.create(device, shader("merge_l"), mLayerBindings(true, m.cbv), true, m.cbv);
     if (fileExists(directory + "/rdna3/m_planes.dxil"))
         m.planes.create(device, shader("m_planes"), {rw(16), MR, {Bind::RwRaw}}, false, false, "m_planes");
+    // frame skip: both shaders or neither (keep_m.comp, carry_m.comp)
+    if (fileExists(directory + "/rdna3/keep_m.dxil") && fileExists(directory + "/rdna3/carry_m.dxil")) {
+        m.keep.create(device, shader("keep_m"), {MR, T, T, MI}, false, false, "keep_m");
+        m.carry.create(device, shader("carry_m"), {MR, T, TL, TL, TL, TL, T, T, MI, MI, MI, MI}, false, false, "carry_m");
+    }
 }
 MModel::~MModel() = default;
 bool MModel::hasExternalStages() const { return bool(impl->planes); }
@@ -192,6 +198,12 @@ struct GameUpscalerM::Impl {
     ID3D12Device* device;
     uint32_t ow, oh, maxRw, maxRh, hw, hh;
     uint32_t frame = 0, rw = 0, rh = 0, current = 0;
+    // frame skip: this recording keeps (frame skip is on) / skips; the last submitted one did; network frames so far
+    // (the window shifts and dither count these only)
+    bool skipOn = false, skipNow = false, keptValid = false, lastSkipped = false;
+    uint32_t net = 0;
+    std::array<MResource, 2> kept;
+    MResource gatesNext, mixNext, covNext;
     float previousJitter[2]{};
     bool pending = false;
     d4r::MFrameSettings pendingSettings{};
@@ -216,7 +228,7 @@ struct GameUpscalerM::Impl {
     struct Cached {
         std::array<MResource, 4> images;
         std::array<DXGI_FORMAT, 4> formats{};
-        std::array<MSet, 2> input, expand, post;
+        std::array<MSet, 2> input, expand, post, keep, carry;
         MSet exposure0, down;
     };
     std::vector<std::unique_ptr<Cached>> cached;
@@ -332,6 +344,11 @@ GameUpscalerM::GameUpscalerM(MModel& model, uint32_t ow, uint32_t oh, uint32_t r
     e.image(e.mvB, rw, rh, DXGI_FORMAT_R16G16_FLOAT); e.image(e.mvC, rw, rh, DXGI_FORMAT_R16G16_FLOAT);
     e.image(e.gates, rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM); e.image(e.mix, rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM);
     e.image(e.covariance, rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    if (m.carry.state) {
+        for (auto& t : e.kept) e.image(t, rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        e.image(e.gatesNext, rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM); e.image(e.mixNext, rw, rh, DXGI_FORMAT_R8G8B8A8_UNORM);
+        e.image(e.covNext, rw, rh, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    }
     MResource* ins[MLayers] = {&e.tokens, &e.merged1, &e.merged2, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.dec2};
     MResource* skips[MLayers] = {&e.empty, &e.empty, &e.empty, &e.empty, &e.empty, &e.empty, &e.empty, &e.empty, &e.skip2, &e.skip1};
     MResource* outs[MLayers] = {&e.skip1, &e.skip2, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.tubeA, &e.tubeB, &e.dec2, &e.dec1};
@@ -412,6 +429,11 @@ GameUpscalerM::Impl::Cached& GameUpscalerM::Impl::bindings(const MGameFrame& fra
                                         {&m.dotWeights, UINT64(m.dec0[0]) * 2}, {&m.vectors, m.dec0[1]}});
         }
         b.post[i] = set(m.post, {{&postP}, color, {&mix}, {&gates}, {&covariance}, {&history[prev]}, {&mvA[i]}, {&mvB}, {&mvC}, {&history[i]}, {&half[i]}, {&packed}, motion});
+        if (model.carry.state) {
+            b.keep[i] = set(model.keep, {{&inputP}, depth, {&mvA[i]}, {&kept[i]}});
+            b.carry[i] = set(model.carry, {{&expandP}, {&mvA[i]}, {&feature[prev]}, {&gates}, {&mix}, {&covariance},
+                                           {&kept[i]}, {&kept[prev]}, {&feature[i]}, {&gatesNext}, {&mixNext}, {&covNext}});
+        }
     }
     b.exposure0 = set(m.exposure[0], {{&exposureP}, color, {&exposureSums}});
     b.down = set(m.down, {{&downP}, color, output, {&packed}});
@@ -477,14 +499,20 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
     if (front) { e.retire(); for (unsigned i = 0; i < 4; ++i) b.images[i].state = source[i].state; }
     const UINT gw = (rw + 31) / 32 * 32, gh = (rh + 31) / 32 * 32;
     const bool reset = s.reset || e.frame == 0 || rw != e.rw || rh != e.rh;
+    if (front) {
+        // never two in a row, never on a reset; only behind a frame that kept what carry_m needs
+        e.skipOn = frameSkip() && bool(m.carry.state);
+        e.skipNow = e.skipOn && e.keptValid && !e.lastSkipped && !reset;
+        if (frameSkip()) reportFrameSkip(bool(m.carry.state));
+    }
     const float fx = float(e.hw) / rw, fy = float(e.hh) / rh;
     const float mx = s.displayMotion ? float(e.hw) / e.ow : fx, my = s.displayMotion ? float(e.hh) / e.oh : fy;
     MEnc0Params input{{int32_t(rw), int32_t(rh)}, {2, 2}, {int32_t(gw / 2), int32_t(gh / 2)}, {s.jitter[0], s.jitter[1]}, {e.previousJitter[0], e.previousJitter[1]},
         {s.motionScale[0] * mx, s.motionScale[1] * my}, {s.motionOffset[0], s.motionOffset[1]}, {fx, fy}, {1.f / fx, 1.f / fy}, {float(e.hw), float(e.hh)},
-        m.l ? m.constants[0] : 9.045065879821777f, m.l ? m.constants[1] : 0.22356846928596497f, s.depthInverted ? 1u : 0u, reset ? 1u : 0u, e.frame & 7u,
+        m.l ? m.constants[0] : 9.045065879821777f, m.l ? m.constants[1] : 0.22356846928596497f, s.depthInverted ? 1u : 0u, reset ? 1u : 0u, e.net & 7u,
         1.f, 0.f, {1.f / e.hw, 1.f / e.hh}, {1.f / e.maxRw, 1.f / e.maxRh}, s.displayMotion ? 1u : 0u,
         {int32_t(e.ow) - 1, int32_t(e.oh) - 1}, {float(e.ow) / rw, float(e.oh) / rh}};
-    if (m.l) input.shift[0] = 2 ^ int32_t((e.frame & 1) * 2);
+    if (m.l) input.shift[0] = 2 ^ int32_t((e.net & 1) * 2);
     MDec0Params expand{{int32_t(rw), int32_t(rh)}, int32_t(gw / 2), reset ? 1u : 0u, {s.jitter[0], s.jitter[1]}, {fx, fy}, {float(e.hw), float(e.hh)},
         {e.previousJitter[0], e.previousJitter[1]}, m.l ? m.constants[2] : 8.f, m.l ? m.constants[3] : 0.07863261550664902f, {1.f / e.maxRw, 1.f / e.maxRh}};
     MPostParams post{{0, 0}, {int32_t(e.hw), int32_t(e.hh)}, {int32_t(rw), int32_t(rh)}, {1.f / fx, 1.f / fy}, {s.jitter[0], s.jitter[1]},
@@ -520,39 +548,50 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
     mWrite(list, e.inputP, &input, sizeof(input)); mWrite(list, e.expandP, &expand, sizeof(expand));
     mWrite(list, e.postP, &post, sizeof(post)); mWrite(list, e.downP, &down, sizeof(down)); mWrite(list, e.exposureP, &exposure, sizeof(exposure));
     for (unsigned i = 0; i < MLayers; ++i) {
-        MLayerParams p{int32_t(gw / 2 / MScale[i]), int32_t(gh / 2 / MScale[i]), MShift[i] ^ int32_t((e.frame & 1) * 2), MShift[i], {}};
+        MLayerParams p{int32_t(gw / 2 / MScale[i]), int32_t(gh / 2 / MScale[i]), MShift[i] ^ int32_t((e.net & 1) * 2), MShift[i], {}};
         std::memcpy(p.o, m.layers[i].data() + 2, sizeof(p.o)); mWrite(list, e.layerP[i], &p, sizeof(p));
     }
     if (m.l) {
-        MLayerParams p{int32_t(gw), int32_t(gh), 2 ^ int32_t((e.frame & 1) * 2), 2, {}};
+        MLayerParams p{int32_t(gw), int32_t(gh), 2 ^ int32_t((e.net & 1) * 2), 2, {}};
         std::memcpy(p.o, m.lEnc0.data() + 2, sizeof(p.o)); mWrite(list, e.encLP, &p, sizeof(p));
-        p.sx = int32_t((e.frame & 1) * 2); p.sy = 0; std::memcpy(p.o, m.lDec0.data() + 2, sizeof(p.o)); mWrite(list, e.decLP, &p, sizeof(p));
+        p.sx = int32_t((e.net & 1) * 2); p.sy = 0; std::memcpy(p.o, m.lDec0.data() + 2, sizeof(p.o)); mWrite(list, e.decLP, &p, sizeof(p));
     }
     stamp(1);
     if (!m.ldr) { e.dispatch(list, b.exposure0, bx, by); e.dispatch(list, e.exposure1, 1, 1); }
     stamp(2);
     const UINT inputBlocks = m.l ? 1 : 2;
     e.dispatch(list, b.input[e.current], ((gw + 9) / 8 + inputBlocks - 1) / inputBlocks, ((gh + 9) / 8 + inputBlocks - 1) / inputBlocks);
-    if (m.l) {
-        e.dispatch(list, e.inputLBlock, (gw + (2 ^ ((e.frame & 1) * 2)) + 3) / 4, (gh + 5) / 4);
+    if (m.l && !e.skipNow) {   // the network's input only: unread on a skipped frame
+        e.dispatch(list, e.inputLBlock, (gw + (2 ^ ((e.net & 1) * 2)) + 3) / 4, (gh + 5) / 4);
         e.dispatch(list, e.mergeL, (gw / 2 + 3) / 4, (gh / 2 + 3) / 4);
     }
+    if (e.skipOn) e.dispatch(list, b.keep[e.current], (rw + 7) / 8, (rh + 7) / 8);
     stamp(3);
     // an external network: the tokens into its plane-layout buffer, then the front ends
-    if (e.external) e.dispatch(list, e.toPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
+    if (e.external && !e.skipNow) e.dispatch(list, e.toPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
     }
     if (!back) return;
-    if (e.external) e.dispatch(list, e.fromPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
+    if (e.skipNow) {}   // no network this frame
+    else if (e.external) e.dispatch(list, e.fromPlanes, ((gw / 2) * (gh / 2) * 16 + 63) / 64, 1);
     else for (unsigned i = 0; i < MLayers; ++i) {
-        const UINT w = gw / 2 / MScale[i], h = gh / 2 / MScale[i], sx = MShift[i] ^ ((e.frame & 1) * 2);
+        const UINT w = gw / 2 / MScale[i], h = gh / 2 / MScale[i], sx = MShift[i] ^ ((e.net & 1) * 2);
         if (m.split && i >= 8) e.dispatch(list, e.patchSets[i - 8], (w / 2 + 5) / 4, (h / 2 + 5) / 4);
         e.dispatch(list, e.layerSets[i], (w + sx + 3) / 4, (h + MShift[i] + 3) / 4);
         if (i < 2) e.dispatch(list, e.mergeSets[i], (w / 2 + 3) / 4, (h / 2 + 3) / 4);
     }
     stamp(4);
-    if (m.l) {
+    if (e.skipNow) {
+        // the previous frame's outputs carried to this frame's pixels, then over the originals
+        e.dispatch(list, b.carry[e.current], (rw + 7) / 8, (rh + 7) / 8);
+        for (const auto& [from, to] : {std::pair<MResource*, MResource*>{&e.gatesNext, &e.gates},
+                                       {&e.mixNext, &e.mix}, {&e.covNext, &e.covariance}}) {
+            from->to(list, D3D12_RESOURCE_STATE_COPY_SOURCE); to->to(list, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(to->resource.Get(), from->resource.Get());
+        }
+    }
+    else if (m.l) {
         if (m.split) e.dispatch(list, e.lPatchSet, (gw / 2 + 5) / 4, (gh / 2 + 5) / 4);
-        e.dispatch(list, e.expandLBlock, (rw + (e.frame & 1) * 2 + 3) / 4, (rh + 3) / 4);
+        e.dispatch(list, e.expandLBlock, (rw + (e.net & 1) * 2 + 3) / 4, (rh + 3) / 4);
         e.dispatch(list, b.expand[e.current], (rw + 7) / 8, (rh + 7) / 8);
     }
     // the DOT2 expansion runs 2x2 blocks of 4x4 tokens a workgroup, D4RML007's f16 WMMA one block (dec0_m.comp)
@@ -587,6 +626,8 @@ void GameUpscalerM::submitted(ID3D12Fence* fence, uint64_t value) {
     }
     e.rw = e.pendingSettings.renderWidth; e.rh = e.pendingSettings.renderHeight;
     e.previousJitter[0] = e.pendingSettings.jitter[0]; e.previousJitter[1] = e.pendingSettings.jitter[1];
+    e.keptValid = e.skipOn; e.lastSkipped = e.skipNow;
+    if (!e.skipNow) ++e.net;
     e.current = 1 - e.current; ++e.frame; e.pending = false; e.retire();
 }
 void GameUpscalerM::discarded() {
@@ -600,6 +641,7 @@ void GameUpscalerM::discarded() {
     }
     e.pending = false;
 }
+bool GameUpscalerM::skipsNetwork() const { return impl->skipNow; }
 bool GameUpscalerM::idle() const { impl->retire(); return !impl->pending && impl->flights.empty(); }
 uint32_t GameUpscalerM::maxRenderWidth() const { return impl->maxRw; }
 uint32_t GameUpscalerM::maxRenderHeight() const { return impl->maxRh; }

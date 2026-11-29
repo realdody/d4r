@@ -1,0 +1,57 @@
+#version 460
+// Frame skip (carry_m.comp), presets M and L: what a frame without the network needs to know about the frame before it
+// to see what has just been uncovered. Per render pixel: the nearest depth of the 3x3 around it, and the motion of the
+// nearest surface there, which the input stage wrote (candidate A, pixels of the 3x image). Runs behind the input stage
+// on every frame while frame skip is on.
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef D4R_HLSL
+struct Params
+#else
+layout(set = 0, binding = 0, std430) readonly buffer Params
+#endif
+{
+    // enc0_m.comp's block
+    ivec2 size;
+    ivec2 shift;
+    ivec2 tok;
+    vec2 jitter, prevJitter;
+    vec2 mvScale, mvOffs;
+    vec2 rnd2hi, hi2rnd;
+    vec2 hiSize;
+    float changeScale, changeGain;
+    uint depthFlag, reset, frame;
+    float expo, expoPrev;
+    float halfInvX, halfInvY, renderInvX, renderInvY;
+    uint displayMv;
+    ivec2 mvMax;
+    vec2 mvPix;
+}
+#ifdef D4R_HLSL
+;
+ByteAddressBuffer p_buf : register(t0);
+static Params p;
+#define D4R_HLSL_INIT_CALL p = p_buf.Load<Params>(0);
+D4R_SAMPLER(depthTex, t1, s1)
+D4R_SAMPLER(mvATex, t2, s2)
+RWTexture2D<float4> keptOut : register(u3);
+#else
+p;
+layout(set = 0, binding = 1) uniform sampler2D depthTex;
+layout(set = 0, binding = 2) uniform sampler2D mvATex;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D keptOut;
+#endif
+void main()
+{
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (at.x >= p.size.x || at.y >= p.size.y) return;
+    float nearest = -1e30;
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            const ivec2 g = at + ivec2(dx, dy);
+            const ivec2 t = ivec2(g.x > 0 ? min(g.x, p.size.x - 1) : 0, g.y > 0 ? min(g.y, p.size.y - 1) : 0);
+            const float d = texelFetch(depthTex, t, 0).r;
+            nearest = max(nearest, p.depthFlag != 0u ? d : 1.0 - d);   // larger = nearer
+        }
+    imageStore(keptOut, at, vec4(nearest, texelFetch(mvATex, at, 0).xy, 0.0));
+}

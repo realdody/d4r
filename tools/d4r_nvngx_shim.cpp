@@ -3065,24 +3065,24 @@ void plugin_draw_tab(void*)
 
     api.Section("Super Resolution");
     bool skip = d4r::frameSkip();
-    if (api.Checkbox("Frame skip (preset K, lossy)", &skip))
+    if (api.Checkbox("Frame skip (presets K, M, L; lossy)", &skip))
     {
         d4r::setFrameSkip(skip);
         api.SetString(g_optiPlugin, "FrameSkip", skip ? "true" : "false");
-        plugin_log(OptiLog_Info, std::string("preset K frame skip: ") + (skip ? "on" : "off"));
+        plugin_log(OptiLog_Info, std::string("frame skip: ") + (skip ? "on" : "off"));
     }
-    api.ItemTooltip("Runs preset K's network on every other frame and reuses its last result in between.\n\n"
+    api.ItemTooltip("Runs the network on every other frame and reuses its last result in between.\n\n"
                     "Faster, but not the same picture: expect more ghosting where things uncover background, and\n"
                     "lights and particles that react a frame late. Frame times alternate between long and short.\n"
-                    "Super Resolution preset K only.\n\n"
+                    "Super Resolution presets K, M and L.\n\n"
                     "Applies at once; Save INI keeps it ([Plugin.d4r] FrameSkip).");
     if (skip && d4r::frameSkipState() == d4r::FrameSkipState::Active)
         api.TextDisabled("Skipping every other frame.");
     else if (skip && d4r::frameSkipState() == d4r::FrameSkipState::Unavailable)
         api.TextColored(1.0f, 0.75f, 0.2f, 1.0f,
-                        "Not skipping: the model lacks the output_k*_skip shader for this output (or, D3D12, it is RGB10A2).");
+                        "Not skipping: the model lacks the frame-skip shaders (rebuild it), or this preset or GPU path has none.");
     else if (skip)
-        api.TextDisabled("No preset K frame since it was turned on.");
+        api.TextDisabled("No preset K, M or L frame since it was turned on.");
 
     api.Section("About");
     api.TextDisabled((std::string("d4r runtime ") + D4R_RUNTIME_BUILD_ID).c_str());

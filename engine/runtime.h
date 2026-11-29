@@ -200,6 +200,14 @@ public:
     // three stamps) and the back (expansion, reconstruction, downsample; four stamps, the first before the expansion).
     void recordFront(VkCommandBuffer command, VkQueryPool stamps = VK_NULL_HANDLE, uint32_t first = 0);
     void recordBack(VkCommandBuffer command, VkQueryPool stamps = VK_NULL_HANDLE, uint32_t first = 0);
+    // Frame skip, between setFrame and recordFront. enabled: frame skip is on, so this frame keeps what a following
+    // skipped frame needs; skip: record this frame without the network (the previous frame's network outputs carried
+    // along the motion, carry_m.comp). Refused after a reset, unless the previous frame was recorded enabled, with an
+    // internal network, or without the model's keep_m.spv / carry_m.spv: skipping() says what the frame does, and a
+    // skipping frame's external network must not run. The window shifts and dither count network frames only.
+    void setSkip(bool skip, bool enabled);
+    bool skipping() const;
+    bool canSkip() const;
     VkImage outputImage() const; // GENERAL; RGBA16F, unless outputCopyIsRaw
     bool outputCopyIsRaw() const; // the frame's image holds the destination's bits, for vkCmdCopyImage
     // Development: the engine's intermediate buffers and render-resolution images (GENERAL), for replays that compare

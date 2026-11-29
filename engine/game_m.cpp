@@ -1,6 +1,7 @@
 #include "game_m.h"
 #include "game_internal.h"
 #include "game_profile.h"
+#include "k_frame.h"
 
 namespace d4r {
 
@@ -11,6 +12,7 @@ struct GameUpscalerM::Impl {
     game_detail::StageProfile profile;
     game_detail::CanonicalInputs fallback;
     bool started = false;
+    bool maySkip = false, skipped = false;   // allowSkip; the last frame ran without the network
     Impl(MModel& m, VkPhysicalDevice p, VkDevice d, uint32_t ow, uint32_t oh, uint32_t rw, uint32_t rh, const ExternalNetwork* external)
         : model(m), engine(m, rw, rh, ow, oh, external), width(rw), height(rh), outputWidth(ow), outputHeight(oh),
           profile(p, d), fallback(p, d, rw, rh, ow, oh) {}   // the motion fallback holds display-resolution vectors too
@@ -62,6 +64,11 @@ void GameUpscalerM::Impl::inputs(VkCommandBuffer cb, const GameFrameM& frame) {
     images.motionLayout = directMotion ? frame.motion.layout : VK_IMAGE_LAYOUT_GENERAL;
     images.depthLayout = directDepth ? frame.depth.layout : VK_IMAGE_LAYOUT_GENERAL;
     g.engine.setFrame(images, s, FrameOutput{directOutput ? frame.output.view : VK_NULL_HANDLE, frame.output.format});
+    // never two in a row, never on a reset
+    const bool wantSkip = g.maySkip && frameSkip();
+    g.engine.setSkip(wantSkip && !g.skipped && !s.reset, wantSkip);
+    if (wantSkip) reportFrameSkip(g.engine.canSkip());
+    g.skipped = g.engine.skipping();
 }
 void GameUpscalerM::Impl::result(VkCommandBuffer cb, const GameFrameM& frame) {
     auto& g = *this;
@@ -69,6 +76,8 @@ void GameUpscalerM::Impl::result(VkCommandBuffer cb, const GameFrameM& frame) {
         !frame.output.x && !frame.output.y) return;
     (g.engine.outputCopyIsRaw() ? game_detail::copyOutputRaw : game_detail::copyOutput)(cb, g.engine.outputImage(), frame.output, g.outputWidth, g.outputHeight);
 }
+void GameUpscalerM::allowSkip() { impl->maySkip = true; }
+bool GameUpscalerM::skipsNetwork() const { return impl->skipped; }
 void GameUpscalerM::record(VkCommandBuffer cb, const GameFrameM& frame) {
     auto& g = *impl;
     g.profile.begin(cb, frame.profile, frame.renderWidth ? frame.renderWidth : g.width,

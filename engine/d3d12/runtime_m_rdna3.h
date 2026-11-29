@@ -44,6 +44,10 @@ public:
     // network, then record the back. submitted / discarded follow once for the whole frame, as after record().
     void recordFront(ID3D12GraphicsCommandList* list, const MGameFrame& frame, const FrameProfiler& profiler = {});
     void recordBack(ID3D12GraphicsCommandList* list, const FrameProfiler& profiler = {});
+    // Frame skip (lossy, setFrameSkip): the last recorded front or frame runs without the network (the previous frame's
+    // network outputs carried along the motion, carry_m.comp): an external network must then not run for it. Never
+    // after a reset or twice in a row; needs the package's rdna3/keep_m.dxil and carry_m.dxil.
+    bool skipsNetwork() const;
     void submitted(ID3D12Fence* fence, uint64_t value);
     void discarded();
     bool idle() const;

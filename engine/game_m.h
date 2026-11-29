@@ -30,6 +30,10 @@ public:
     // part after it (expansion, reconstruction, downsample, the copy into the game's output). The network must run
     // between the two on the GPU; the caller orders them (the shim splits the game's command list there).
     void recordFront(VkCommandBuffer command, const GameFrameM& frame);
+    // Frame skip (lossy, setFrameSkip; external networks only): only for a caller that asks, because it must then leave
+    // its network out of a frame for which skipsNetwork() says so (after recordFront).
+    void allowSkip();
+    bool skipsNetwork() const;
     void recordBack(VkCommandBuffer command, const GameFrameM& frame);
 private:
     struct Impl;

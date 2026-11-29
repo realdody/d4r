@@ -90,6 +90,7 @@ struct MModel::Impl {
     VkPipelineCache cache = VK_NULL_HANDLE;
     std::once_flag networkOnce;
     Pipeline input, expand, post, postQuality, postCompact, down, downRgb10, downR11;
+    Pipeline keep, carry;   // frame skip (MEngine::setSkip); optional
     Pipeline inputFeatures;                    // optional RDNA4 L split feature/embedding boundary
     Pipeline inputPlanes, expandPlanes;         // token buffers in NGX's plane layout, for an external (HIP) network
     Pipeline downRgba8, downRgba32, downBgra8, downE5;   // wide: f32 stores; downRgb10 and downR11 are the same there
@@ -355,6 +356,11 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     const uint32_t forced = waveEnv && !std::strcmp(waveEnv, "32") ? 32 : waveEnv && !std::strcmp(waveEnv, "64") ? 64 : 0;
     const uint32_t wave = forced ? forced : 64, postWave = forced ? forced : m.dot2 || m.wide ? 32 : 64;
     const uint32_t downWave = forced ? forced : m.wide ? 32 : 64;
+    // frame skip (MEngine::setSkip): both shaders or neither
+    if (exists(directory + "/keep_m.spv") && exists(directory + "/carry_m.spv")) {
+        m.keep.create(device, directory + "/keep_m.spv", {b,t,t,s}, 0, cache);
+        m.carry.create(device, directory + "/carry_m.spv", {b,t,t,t,t,t,t,t,s,s,s,s}, 0, cache);
+    }
     auto postTypes = std::vector<VkDescriptorType>{b,t,t,t,t,t,t,t,t,s,s,b};
     if (m.displayMotion) postTypes.push_back(t);    // the game's motion texture
     // the dot2 models' reconstruction writes its half-resolution mean as RGB10A2 (post_m.comp HALF_RGB10)
@@ -444,6 +450,14 @@ struct MEngine::Impl {
     Buffer preparedFeatures;                  // optional per-block FP8 features across split input dispatches
     std::array<Tex, 2> mvA, feat, hist, half;
     Tex mvB, mvC, gates, mix, cov;
+    // frame skip: keep_m.comp's per-pixel depth and motion of this and the previous frame, and carry_m.comp's outputs
+    // before they are copied over the gates, weights and covariance
+    std::array<Tex, 2> kept;
+    Tex gatesNext, mixNext, covNext;
+    std::array<VkDescriptorSet, 2> keepSets{}, carrySets{};
+    // this frame (setSkip), whether the previous one kept, and the network frames so far
+    bool skipOn = false, skipNow = false, resetNow = false, keptValid = false;
+    unsigned net = 0;
     Tex output;   // the engine's own output: only for frames that do not write the caller's image (created on first use)
     std::map<VkFormat, Tex> outputRaw;   // the same in a destination's bit layout, for a raw copy (Model::Impl::ownStoreFor)
     Tex* outputCopy = nullptr;
@@ -462,7 +476,7 @@ struct MEngine::Impl {
         FrameImages images{};
         FrameOutput finalOutput{};
         VkDescriptorPool pool = VK_NULL_HANDLE;
-        std::array<VkDescriptorSet, 2> input{}, post{};
+        std::array<VkDescriptorSet, 2> input{}, post{}, keep{};
         VkDescriptorSet exposure = VK_NULL_HANDLE, down = VK_NULL_HANDLE;
     };
     std::vector<Bindings> bindings;
@@ -531,9 +545,16 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     for (auto& t : e.hist) t.create(d, e.hw, e.hh, VK_FORMAT_R16G16B16A16_SFLOAT);
     // The native formatted RGB10 history has RGBA32F backing. UNORM filtering differs by up to three ulps.
     for (auto& t : e.half) t.create(d, e.hw / 2, e.hh / 2, model.impl->halfRgb10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_R32G32B32A32_SFLOAT);
-    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 160}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 48}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}};
+    const bool skippable = e.external && e.model.carry.handle;
+    if (skippable) {
+        for (auto& t : e.kept) t.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16B16A16_SFLOAT);
+        e.gatesNext.create(d, renderWidth, renderHeight, VK_FORMAT_R8G8B8A8_UNORM);
+        e.mixNext.create(d, renderWidth, renderHeight, VK_FORMAT_R8G8B8A8_UNORM);
+        e.covNext.create(d, renderWidth, renderHeight, VK_FORMAT_R16G16B16A16_SFLOAT);
+    }
+    VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 164}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 68}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 44}};
     VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pi.maxSets = 24; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
+    pi.maxSets = 28; pi.poolSizeCount = 3; pi.pPoolSizes = sizes;
     VKCHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &e.pool));
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
@@ -619,13 +640,27 @@ MEngine::MEngine(MModel& model, uint32_t renderWidth, uint32_t renderHeight, uin
     bindBuffer(dev, e.expSets[1], 3, e.enc0P); bindBuffer(dev, e.expSets[1], 4, e.postP); bindBuffer(dev, e.expSets[1], 5, e.downP);
     e.downSet = descriptorSet(dev, e.pool, m.down.descriptors);
     bindBuffer(dev, e.downSet, 0, e.downP); bindBuffer(dev, e.downSet, 3, e.packed);   // binding 2, the output: setFrame
+    for (unsigned i = 0; skippable && i < 2; ++i) {
+        e.keepSets[i] = descriptorSet(dev, e.pool, m.keep.descriptors);   // binding 1, the game's depth: setFrame
+        bindBuffer(dev, e.keepSets[i], 0, e.enc0P);
+        bindImage(dev, e.keepSets[i], 2, e.mvA[i].view, e.nearest); bindImage(dev, e.keepSets[i], 3, e.kept[i].view);
+        auto set = e.carrySets[i] = descriptorSet(dev, e.pool, m.carry.descriptors);
+        bindBuffer(dev, set, 0, e.dec0P);
+        bindImage(dev, set, 1, e.mvA[i].view, e.nearest); bindImage(dev, set, 2, e.feat[1 - i].view, e.linear);
+        bindImage(dev, set, 3, e.gates.view, e.linear); bindImage(dev, set, 4, e.mix.view, e.linear); bindImage(dev, set, 5, e.cov.view, e.linear);
+        bindImage(dev, set, 6, e.kept[i].view, e.nearest); bindImage(dev, set, 7, e.kept[1 - i].view, e.nearest);
+        bindImage(dev, set, 8, e.feat[i].view); bindImage(dev, set, 9, e.gatesNext.view);
+        bindImage(dev, set, 10, e.mixNext.view); bindImage(dev, set, 11, e.covNext.view);
+    }
 }
 MEngine::~MEngine() = default;
 void MEngine::recordInitialize(VkCommandBuffer cb) {
     auto& e = *impl;
     if (e.initialized) throw std::runtime_error("engine initialization already recorded");
     VkClearColorValue zero{}; VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    for (Tex* t : {&e.mvA[0], &e.mvA[1], &e.mvB, &e.mvC, &e.feat[0], &e.feat[1], &e.gates, &e.mix, &e.cov, &e.hist[0], &e.hist[1], &e.half[0], &e.half[1]}) {
+    for (Tex* t : {&e.mvA[0], &e.mvA[1], &e.mvB, &e.mvC, &e.feat[0], &e.feat[1], &e.gates, &e.mix, &e.cov, &e.hist[0], &e.hist[1], &e.half[0], &e.half[1],
+                   &e.kept[0], &e.kept[1], &e.gatesNext, &e.mixNext, &e.covNext}) {
+        if (!t->handle) continue;   // the last five: only with frame skip
         imageBarrier(cb, t->handle, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, VK_ACCESS_TRANSFER_WRITE_BIT);
         vkCmdClearColorImage(cb, t->handle, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
     }
@@ -650,6 +685,7 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
     if (e.external && (rw != e.maxRw || rh != e.maxRh))
         throw std::runtime_error("external M/L network requires its constructor render size");
     const bool reset = s.reset || e.frame == 0 || rw != e.rw || rh != e.rh;
+    e.resetNow = reset; e.skipOn = e.skipNow = false;
     e.rw = rw; e.rh = rh;
     e.gw = (rw + 31) / 32 * 32; e.gh = (rh + 31) / 32 * 32;
     e.quality = uint64_t(e.hw) < 3ull * rw || uint64_t(e.hh) < 3ull * rh;
@@ -663,7 +699,7 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
     e.enc0 = {{int32_t(e.rw), int32_t(e.rh)}, {2, 2}, {int32_t(e.gw / 2), int32_t(e.gh / 2)}, {s.jitter[0], s.jitter[1]}, {e.prevJitter[0], e.prevJitter[1]},
               {s.motionScale[0] * mx, s.motionScale[1] * my}, {s.motionOffset[0], s.motionOffset[1]}, {fx, fy}, {1.f / fx, 1.f / fy}, {float(e.hw), float(e.hh)},
               L ? e.model.lConst[0] : 9.045065879821777f, L ? e.model.lConst[1] : 0.22356846928596497f,
-              s.depthInverted ? 1u : 0u, reset ? 1u : 0u, e.frame & 7u, 1.f, 0.f, {1.f / float(e.hw), 1.f / float(e.hh)}, {1.f / float(e.maxRw), 1.f / float(e.maxRh)},
+              s.depthInverted ? 1u : 0u, reset ? 1u : 0u, e.net & 7u, 1.f, 0.f, {1.f / float(e.hw), 1.f / float(e.hh)}, {1.f / float(e.maxRw), 1.f / float(e.maxRh)},
               s.displayMotion ? 1u : 0u, {int32_t(e.ow) - 1, int32_t(e.oh) - 1}, {float(e.ow) / float(e.rw), float(e.oh) / float(e.rh)}};
     e.dec0 = {{int32_t(e.rw), int32_t(e.rh)}, int32_t(e.gw / 2), reset ? 1u : 0u, {s.jitter[0], s.jitter[1]}, {fx, fy}, {float(e.hw), float(e.hh)},
               {e.prevJitter[0], e.prevJitter[1]}, L ? e.model.lConst[2] : 8.f, L ? e.model.lConst[3] : 0.07863261550664902f, {1.f / float(e.maxRw), 1.f / float(e.maxRh)}};
@@ -698,12 +734,12 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
         Impl::Bindings b;
         b.images = images; b.finalOutput = finalOutput;
         if (e.bindings.empty()) {
-            b.input = e.enc0Sets; b.post = e.postSets; b.exposure = e.expSets[0]; b.down = e.downSet;
+            b.input = e.enc0Sets; b.post = e.postSets; b.exposure = e.expSets[0]; b.down = e.downSet; b.keep = e.keepSets;
         } else {
-            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
-                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 32}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16}};
+            VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 34},
+                {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 36}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 18}};
             VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            info.maxSets = 6; info.poolSizeCount = 3; info.pPoolSizes = sizes;
+            info.maxSets = 8; info.poolSizeCount = 3; info.pPoolSizes = sizes;
             VKCHECK(vkCreateDescriptorPool(dev, &info, nullptr, &b.pool));
         }
         try {
@@ -719,6 +755,14 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
                 if (b.pool) {
                     b.input[i] = descriptorSet(dev, b.pool, (e.external ? m.inputPlanes : m.input).descriptors);
                     b.post[i] = descriptorSet(dev, b.pool, m.post.descriptors);
+                }
+                if (e.keepSets[0]) {
+                    if (b.pool) {
+                        b.keep[i] = descriptorSet(dev, b.pool, m.keep.descriptors);
+                        bindBuffer(dev, b.keep[i], 0, e.enc0P);
+                        bindImage(dev, b.keep[i], 2, e.mvA[i].view, e.nearest); bindImage(dev, b.keep[i], 3, e.kept[i].view);
+                    }
+                    bindImage(dev, b.keep[i], 1, images.depth, e.nearest, images.depthLayout);
                 }
                 auto in = b.input[i], post = b.post[i];
                 if (L && !m.wide) {
@@ -759,7 +803,7 @@ void MEngine::setFrame(const FrameImages& images, const MFrameSettings& s, Frame
         }
         found = e.bindings.end() - 1;
     }
-    e.enc0Sets = found->input; e.postSets = found->post;
+    e.enc0Sets = found->input; e.postSets = found->post; e.keepSets = found->keep;
     e.expSets[0] = found->exposure; e.downSet = found->down;
     e.downStore = finalOutput.view ? e.model.downFor(finalOutput.format) : ownStore.store ? ownStore.store : &e.model.down;
     e.frameSet = true;
@@ -775,6 +819,14 @@ void openStages(VkCommandBuffer cb) {
 void closeStages(VkCommandBuffer cb) { memoryBarrier(cb, compute, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT); }
 }
 // exposure and the input stage; writes three stamps
+void MEngine::setSkip(bool skip, bool enabled) {
+    auto& e = *impl;
+    if (!e.frameSet || e.frontDone) throw std::runtime_error("setSkip goes between setFrame and recordFront");
+    e.skipOn = enabled && canSkip();
+    e.skipNow = skip && e.skipOn && e.keptValid && !e.resetNow;
+}
+bool MEngine::skipping() const { return impl->skipNow; }
+bool MEngine::canSkip() const { return impl->keepSets[0] != VK_NULL_HANDLE; }
 void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) {
     auto& e = *impl; auto& m = e.model;
     if (!e.initialized || !m.uploaded || !e.frameSet || e.frontDone) throw std::runtime_error("initialize/upload/setFrame before recording inference");
@@ -785,18 +837,18 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     vkCmdUpdateBuffer(cb, e.expP.handle, 0, sizeof(e.exposure), &e.exposure);
     if (!e.external) for (unsigned l = 0; l < MLayers; ++l) {
         const int32_t grid[4] = {int32_t(e.gw / 2 / MScale[l]), int32_t(e.gh / 2 / MScale[l]),
-                                MShift[l] ^ int32_t((e.frame & 1u) * 2u), MShift[l]};
+                                MShift[l] ^ int32_t((e.net & 1u) * 2u), MShift[l]};
         vkCmdUpdateBuffer(cb, e.layerP[l].handle, 0, sizeof(grid), grid);
     }
     if (m.presetL && m.wide) {
         // the native stages' block grids follow NGX's alternating shift (below); these stages use the same blocks
-        e.enc0.shift[0] = 2 ^ int32_t((e.frame & 1u) * 2u);
-        e.dec0.tokW = int32_t((e.frame & 1u) * 2u);
+        e.enc0.shift[0] = 2 ^ int32_t((e.net & 1u) * 2u);
+        e.dec0.tokW = int32_t((e.net & 1u) * 2u);
         vkCmdUpdateBuffer(cb, e.enc0P.handle, 0, sizeof(e.enc0), &e.enc0); vkCmdUpdateBuffer(cb, e.dec0P.handle, 0, sizeof(e.dec0), &e.dec0);
     } else if (m.presetL) {
         // NGX alternates the horizontal window shift every frame: input stage (2, 2) / (0, 2), expansion (0, 0) / (2, 0)
-        const int32_t in[4] = {int32_t(e.gw), int32_t(e.gh), 2 ^ int32_t((e.frame & 1u) * 2u), 2};
-        const int32_t ex[4] = {int32_t(e.gw), int32_t(e.gh), int32_t((e.frame & 1u) * 2u), 0};
+        const int32_t in[4] = {int32_t(e.gw), int32_t(e.gh), 2 ^ int32_t((e.net & 1u) * 2u), 2};
+        const int32_t ex[4] = {int32_t(e.gw), int32_t(e.gh), int32_t((e.net & 1u) * 2u), 0};
         vkCmdUpdateBuffer(cb, e.enc0LP.handle, 0, sizeof(in), in);
         vkCmdUpdateBuffer(cb, e.dec0LP.handle, 0, sizeof(ex), ex);
     }
@@ -818,6 +870,7 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     }
     dispatch(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + 2 + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks);
     if (m.dot2 && m.presetL) { nextStage(cb); dispatch(cb, e.external ? m.mergePlanes : m.mergeL, e.mergeLSet, (e.gw / 2 + 7) / 8, (e.gh / 2 + 7) / 8); }
+    if (e.skipOn) { nextStage(cb); dispatch(cb, m.keep, e.keepSets[e.current], (e.rw + 7) / 8, (e.rh + 7) / 8); }
     stamp();
     if (e.external) closeStages(cb); else nextStage(cb);
     e.frontDone = true;
@@ -831,10 +884,24 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
     uint32_t query = first;
     auto stamp = [&] { if (stamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, query++); };
     stamp();
-    if (m.presetL) {
+    if (e.skipNow) {
+        // no network: the previous frame's outputs carried to this frame's pixels, then over the originals
+        dispatch(cb, m.carry, e.carrySets[i], (e.rw + 7) / 8, (e.rh + 7) / 8);
+        memoryBarrier(cb, compute, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+        const std::pair<const Tex*, const Tex*> carried[3] = {{&e.gatesNext, &e.gates}, {&e.mixNext, &e.mix}, {&e.covNext, &e.cov}};
+        for (const auto& [from, to] : carried) {
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.extent = {e.rw, e.rh, 1};
+            vkCmdCopyImage(cb, from->handle, VK_IMAGE_LAYOUT_GENERAL, to->handle, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+        }
+        memoryBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, compute, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
+    }
+    else if (m.presetL) {
         // the blocks with a pixel of the render size (the stage writes no other; a block's windows are its own): one
         // more in x on frames whose expansion shift is 2; dot2: workgroups of two blocks in x
-        const uint32_t bx = (e.rw + (e.frame & 1u) * 2u + 7) / 8, by = (e.rh + 7) / 8;
+        const uint32_t bx = (e.rw + (e.net & 1u) * 2u + 7) / 8, by = (e.rh + 7) / 8;
         dispatch(cb, e.external ? m.expandPlanes : m.expand, e.dec0Sets[i], m.dot2 ? (bx + 1) / 2 : bx, by);
     }
     else if (m.dot2)    // workgroups of 2x2 blocks
@@ -854,6 +921,8 @@ void MEngine::recordBack(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first)
     dispatch(cb, *e.downStore, e.downSet, (e.ow + 7) / 8, (e.oh + 63) / 64);
     stamp();
     closeStages(cb);
+    e.keptValid = e.skipOn;
+    if (!e.skipNow) ++e.net;
     e.current = 1 - e.current; ++e.frame; e.frameSet = false; e.frontDone = false;
 }
 void MEngine::recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first) {
@@ -868,7 +937,7 @@ void MEngine::recordFrame(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
     auto layerBarrier = [&] { if (m.dot2) nextStage(cb); else emptyStage(cb); };
     for (unsigned l = 0; l < MLayers; ++l) {
         const uint32_t w = e.gw / 2 / MScale[l], h = e.gh / 2 / MScale[l];
-        dispatch(cb, m.network[l], e.layerSets[l], (w + (MShift[l] ^ ((e.frame & 1u) * 2u)) + 7) / 8, (h + MShift[l] + 7) / 8); layerBarrier();
+        dispatch(cb, m.network[l], e.layerSets[l], (w + (MShift[l] ^ ((e.net & 1u) * 2u)) + 7) / 8, (h + MShift[l] + 7) / 8); layerBarrier();
         if (m.dot2 && l < 2) { dispatch(cb, m.mergeDot2[l], e.mergeSets[l], (w / 2 + 7) / 8, (h / 2 + 7) / 8); layerBarrier(); }
         if (stamps && layerStamps) vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, stamps, first + 7 + l);
     }

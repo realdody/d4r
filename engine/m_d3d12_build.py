@@ -107,6 +107,9 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
         if exact: stage('down_m', 'down_m_rgba8', ['-DSEG=2', '-DOUTPUT_RGBA8=1', *wide, *light], wave=64)
         for i in range(2):
             hlsl_build.build(HERE / 'exposure_k.comp', out / f'exposure_m{i}.dxil', ['-DMODE=1', f'-DPASS={i}'] + native_half, wave=64, dxc=dxc)
+        # frame skip: the pass that keeps a network frame's depth and motion, and the frame without the network
+        for name in ('keep_m', 'carry_m'):
+            hlsl_build.build(HERE / (name + '.comp'), out / (name + '.dxil'), wave=32, dxc=dxc)
         # d3dhip on RDNA 3: the token-major tokens / dec1 to and from the HIP network's plane layout (d3d12/m_planes.hlsl)
         subprocess.run([compiler, '-nologo', '-T', 'cs_6_0', '-E', 'main', '-O3', str(HERE / 'd3d12' / 'm_planes.hlsl'),
                         '-Fo', str(out / 'm_planes.dxil')], check=True)
