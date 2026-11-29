@@ -267,6 +267,7 @@ def main():
         glsl('down_m.comp', f'down_m_wide_{store}.spv', ['-DWIDE_STORE=1', f'-D{define}=1'] + (['-DLDR=1'] if a.ldr else []))
     glsl('keep_m.comp', 'keep_m.spv')     # frame skip (MEngine::setSkip)
     glsl('carry_m.comp', 'carry_m.spv')
+    glsl('enc0_m.comp', 'enc0_m_mv.spv', ['-DPLANES=1', '-DWIDE=1', '-DENC0_MV_ONLY=1'])   # a skipped frame's input: motion only
     # the network, input and expansion stages for GPUs without cooperative matrices or FP8 (RDNA2): v_dot2 on the
     # matrices widened to binary16 at load (layer_m_dot2.comp, runtime_m.inc widenM), the relaxed build's arithmetic
     for name, out in SHADERS.items(): glsl('layer_m_dot2.comp', out + '_dot2.spv', dot2_defines(name))

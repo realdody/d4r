@@ -91,6 +91,7 @@ struct MModel::Impl {
     std::once_flag networkOnce;
     Pipeline input, expand, post, postQuality, postCompact, down, downRgb10, downR11;
     Pipeline keep, carry;   // frame skip (MEngine::setSkip); optional
+    Pipeline inputMv;       // preset M on a skipped frame: the motion surfaces only (optional)
     Pipeline inputFeatures;                    // optional RDNA4 L split feature/embedding boundary
     Pipeline inputPlanes, expandPlanes;         // token buffers in NGX's plane layout, for an external (HIP) network
     Pipeline downRgba8, downRgba32, downBgra8, downE5;   // wide: f32 stores; downRgb10 and downR11 are the same there
@@ -360,6 +361,8 @@ MModel::MModel(VkPhysicalDevice physical, VkDevice device, const std::string& di
     if (exists(directory + "/keep_m.spv") && exists(directory + "/carry_m.spv")) {
         m.keep.create(device, directory + "/keep_m.spv", {b,t,t,s}, 0, cache);
         m.carry.create(device, directory + "/carry_m.spv", {b,t,t,t,t,t,t,t,s,s,s,s}, 0, cache);
+        if (!m.presetL && m.wide && exists(directory + "/enc0_m_mv.spv"))
+            m.inputMv.create(device, directory + "/enc0_m_mv.spv", inTypes, 32, cache);
     }
     auto postTypes = std::vector<VkDescriptorType>{b,t,t,t,t,t,t,t,t,s,s,b};
     if (m.displayMotion) postTypes.push_back(t);    // the game's motion texture
@@ -868,7 +871,8 @@ void MEngine::recordFront(VkCommandBuffer cb, VkQueryPool stamps, uint32_t first
         dispatch(cb, m.inputFeatures, e.enc0Sets[e.current], (e.gw + 9) / 8, (e.gh + 9) / 8);
         nextStage(cb);
     }
-    dispatch(cb, e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + 2 + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks);
+    // a skipped frame has no use for the features and tokens: the motion surfaces only, where the package has that pass
+    dispatch(cb, e.skipNow && m.inputMv.handle ? m.inputMv : e.external ? m.inputPlanes : m.input, e.enc0Sets[e.current], ((e.gw + 2 + 7) / 8 + blocks - 1) / blocks, ((e.gh + 2 + 7) / 8 + blocks - 1) / blocks);
     if (m.dot2 && m.presetL) { nextStage(cb); dispatch(cb, e.external ? m.mergePlanes : m.mergeL, e.mergeLSet, (e.gw / 2 + 7) / 8, (e.gh / 2 + 7) / 8); }
     if (e.skipOn) { nextStage(cb); dispatch(cb, m.keep, e.keepSets[e.current], (e.rw + 7) / 8, (e.rh + 7) / 8); }
     stamp();

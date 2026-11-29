@@ -121,6 +121,9 @@ void gatherFeatures(uint pi, ivec2 block, float e1, float e2, bool fusedFourth, 
     {
         imageStore(mvAOut, m, vec4(mvA, 0.0, 0.0)); imageStore(mvBOut, m, vec4(mvB, 0.0, 0.0)); imageStore(mvCOut, m, vec4(mvC, 0.0, 0.0));
     }
+#ifdef ENC0_MV_ONLY
+    return;     // a skipped frame (frame skip): no network, so no features
+#endif
     const vec3 own = texelFetch(colorTex, texel(m), 0).rgb;
     // how much the motion changed since the previous frame
     vec2 prevPixel = clamp(((f + EP.prevJitter) + mvA * EP.hi2rnd) * vec2(EP.renderInvX, EP.renderInvY), vec2(0.0), vec2(EP.size) * vec2(EP.renderInvX, EP.renderInvY));

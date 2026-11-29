@@ -89,6 +89,7 @@ def build(directory, math='fast', dxc=None, glslang=None, layer_params='cbv', ex
             matrix('merge_m_wmma.hlsl', 'merge_l', ['-DC=32', '-DXC=64'])
         else:
             stage('enc0_m', 'enc0_m', ['-DDOT2=1', f'-DD4R_M_INPUT_WMMA={int(input_wmma)}', *light])
+            stage('enc0_m', 'enc0_m_mv', ['-DENC0_MV_ONLY=1', '-DWIDE=1', '-DPLANES=1', *light])   # a skipped frame's input: motion only
             if f16_expand:   # dec0_m.comp's own D3D12 declarations (D4R_HLSL), as compile_m.py builds RDNA 4's
                 hlsl_build.build(HERE / 'dec0_m.comp', out / 'dec0_m.dxil', ['-DD4R_M_EXPAND_F16=1', *native_half], wave=32, dxc=dxc)
             else:

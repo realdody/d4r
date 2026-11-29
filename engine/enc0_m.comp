@@ -129,7 +129,7 @@ layout(set = 0, binding = 11, std430) readonly buffer W16 { uint w[]; } w16;    
 #endif
 layout(set = 0, binding = 12, std430) readonly buffer Noise { uint16_t n[]; } noise;   // 8 x 16 x 16
 layout(set = 0, binding = 13, std430) writeonly buffer Out { uint a[]; } outb;         // [tok.y][tok.x][64] FP8
-#else
+#elif !defined(ENC0_MV_ONLY)   // (the motion-only variant has no use for the matrices and tokens)
 #if WIDE
 // [64][128] binary16 (runtime_m.inc): a column's 16 K values are contiguous, so an operand is two 16-byte loads
 layout(set = 0, binding = 10, std430) readonly buffer W8 { f16vec4 w[]; } w8;
@@ -140,12 +140,24 @@ layout(set = 0, binding = 13, std430) writeonly buffer Out { floate4m3_t a[]; } 
 #endif
 layout(set = 0, binding = 11, std430) readonly buffer W16 { f16vec4 w[]; } w16;        // bias, 16 equal rows of 64
 layout(set = 0, binding = 12, std430) readonly buffer Noise { uint16_t n[]; } noise;   // 8 x 16 x 16
+#else
+layout(set = 0, binding = 12, std430) readonly buffer Noise { uint16_t n[]; } noise;   // declared for enc0_features.glsl
 #endif
 #endif
 #ifndef PLANES
 #define PLANES 0
 #endif
-#if DOT2
+#ifdef ENC0_MV_ONLY
+// frame skip: the motion surfaces of the frame's pixels (what the reconstruction and carry_m read), nothing else
+#include "enc0_features.glsl"
+void main()
+{
+    const ivec2 block = 8 * ivec2(gl_WorkGroupID.xy) - p.shift;
+    ENC0_OUT;
+    gatherFeatures(gl_LocalInvocationIndex, block, 1.0, 1.0, true, fe);
+    gatherFeatures(gl_LocalInvocationIndex + 32u, block, 1.0, 1.0, false, fe);
+}
+#elif DOT2
 #if PLANES
 #error "the plane layout is for the HIP network, which needs FP8"
 #endif

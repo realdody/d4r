@@ -78,6 +78,7 @@ struct MModel::Impl {
     Pipeline input, inputLBlock, expand, headL, post, postQuality, postCompact, down, downRgb10, downRgba8, mergeL;
     Pipeline planes;   // d3dhip: tokens / dec1 to and from the HIP network's plane layout (optional, m_planes.dxil)
     Pipeline keep, carry;   // frame skip (optional, rdna3/keep_m.dxil and carry_m.dxil)
+    Pipeline inputMv;       // preset M on a skipped frame: the motion surfaces only (optional, enc0_m_mv.dxil)
 };
 std::string MModel::missingShaders(const std::string& directory, bool l) {
     std::string missing;
@@ -167,6 +168,8 @@ MModel::MModel(ID3D12Device* device, const std::string& directory) : impl(std::m
     }
     const std::string suffix = m.l ? "_l" : "_m";
     m.input.create(device, shader("enc0" + suffix), mInputBindings(m.l, m.inputWmma), m.inputWmma || m.exact, false, ("enc0" + suffix).c_str());
+    if (!m.l && fileExists(directory + "/rdna3/enc0_m_mv.dxil"))
+        m.inputMv.create(device, shader("enc0_m_mv"), mInputBindings(m.l, m.inputWmma), m.inputWmma || m.exact, false, "enc0_m_mv");
     m.expand.create(device, shader("dec0" + suffix), m.l ? mLayerBindings(false, m.cbv) : m.f16Expand ? mExpandF16Bindings() : mExpandBindings(false), m.l || m.exact, m.l && m.cbv, ("dec0" + suffix).c_str());
     if (m.l) {
         m.inputLBlock.create(device, shader("enc0_l_network"), mLayerBindings(false, m.cbv), true, m.cbv, "enc0_l_network");
@@ -560,7 +563,9 @@ void GameUpscalerM::Impl::recordPart(Impl& e, ID3D12GraphicsCommandList* list, c
     if (!m.ldr) { e.dispatch(list, b.exposure0, bx, by); e.dispatch(list, e.exposure1, 1, 1); }
     stamp(2);
     const UINT inputBlocks = m.l ? 1 : 2;
-    e.dispatch(list, b.input[e.current], ((gw + 9) / 8 + inputBlocks - 1) / inputBlocks, ((gh + 9) / 8 + inputBlocks - 1) / inputBlocks);
+    // a skipped frame has no use for the features and tokens: the motion surfaces only (one block a group)
+    if (e.skipNow && m.inputMv.state) e.dispatch(list, b.input[e.current], (gw + 9) / 8, (gh + 9) / 8, &m.inputMv);
+    else e.dispatch(list, b.input[e.current], ((gw + 9) / 8 + inputBlocks - 1) / inputBlocks, ((gh + 9) / 8 + inputBlocks - 1) / inputBlocks);
     if (m.l && !e.skipNow) {   // the network's input only: unread on a skipped frame
         e.dispatch(list, e.inputLBlock, (gw + (2 ^ ((e.net & 1) * 2)) + 3) / 4, (gh + 5) / 4);
         e.dispatch(list, e.mergeL, (gw / 2 + 3) / 4, (gh / 2 + 3) / 4);
