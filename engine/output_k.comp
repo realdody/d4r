@@ -447,6 +447,20 @@ void main()
     }
     const vec2 mvt = texelFetch(motionTex, clampOrigin(mvAt, p.mvOrigin, p.mvMax), 0).xy;
     const vec2 mv = CANONICAL_INPUT ? canonicalHalf(mvt) : mvt;
+#if K_SKIP
+    // Does anything beside this pixel move differently? (for the clamp of the history below). Tested here, where little
+    // else is live: with the four reads down there the shader took 82 vector registers, not 72 (gfx1101, wave64).
+    bool edge = false;
+    if (!displayMv)
+    {
+        const ivec2 off[4] = {ivec2(-3, 0), ivec2(3, 0), ivec2(0, -3), ivec2(0, 3)};
+        for (int n = 0; n < 4; ++n)
+        {
+            const vec2 other = texelFetch(motionTex, clampOrigin(mvAt + off[n], p.mvOrigin, p.mvMax), 0).xy;
+            edge = edge || length(p.mvScale * (other - mv)) > 1.0;
+        }
+    }
+#endif
     const vec2 q = pc + p.mvScale * (mv + p.mvOffs);          // where this pixel was, in output pixels
     const vec2 qv = q * p.invOutValid;
     bool noHist = (p.flags & 1u) != 0u || qv.x < 0.0 || qv.x > 1.0 || qv.y < 0.0 || qv.y > 1.0;
@@ -664,13 +678,6 @@ void main()
     // samples around the pixel. Not elsewhere, where that would erase detail finer than the render pixels.
     if (!noHist && !displayMv)
     {
-        const ivec2 off[4] = {ivec2(-3, 0), ivec2(3, 0), ivec2(0, -3), ivec2(0, 3)};
-        bool edge = false;
-        for (int n = 0; n < 4; ++n)
-        {
-            const vec2 other = texelFetch(motionTex, clampOrigin(mvAt + off[n], p.mvOrigin, p.mvMax), 0).xy;
-            edge = edge || length(p.mvScale * (other - mv)) > 1.0;
-        }
         if (edge)
         {
             const vec2 nr = pc * p.near2rnd + p.rndOffs;
