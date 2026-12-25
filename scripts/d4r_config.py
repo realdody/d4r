@@ -250,6 +250,11 @@ def main(argv):
     if network in ("hip", "vulkan"):
         env["D4R_ENGINE_NETWORK"] = network
     # vkhip is on unless disabled; under Enabled = auto the shim keeps K on the native kernels when it cannot load
+    # EngineOnly: d4r.ini true/false; auto/absent leaves the shim's default (off). The shim reads the same key
+    # from d4r.ini directly; this export covers the launcher path.
+    engine_only = flag("Engine", "EngineOnly")
+    if engine_only is not None:
+        env["D4R_ENGINE_ONLY"] = "1" if engine_only else "0"
     env["D4R_ENGINE_VKHIP"] = "0" if flag("Engine", "ExperimentalVkHip") is False else "1"
     # Ray Reconstruction's native stages: auto = A - C and D - E on, F off (the shim's own default); an explicit
     # true or false forces every preset. ExperimentalVkHip = false turns it off with everything else.
